@@ -28,3 +28,7 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## EventEase application structure
+
+- Keep pages in TanStack Start file-based routes and keep the EventEase demo frontend-only; persist attendee and organizer demo state through a hydration-safe browser-storage provider, because the brief excludes a backend.
