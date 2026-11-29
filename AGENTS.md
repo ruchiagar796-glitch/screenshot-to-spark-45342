@@ -31,4 +31,4 @@ use the editor.
 
 ## EventEase application structure
 
-- Keep pages in TanStack Start file-based routes and keep the EventEase demo frontend-only; persist attendee and organizer demo state through a hydration-safe browser-storage provider, because the brief excludes a backend.
+- Keep pages in TanStack Start file-based routes and persist EventEase accounts, roles, events, and bookings in Lovable Cloud with row-level security as the authorization boundary; the supported hosting runtime cannot run an Express/MongoDB server.

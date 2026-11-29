@@ -14,16 +14,173 @@ export type Database = {
   }
   public: {
     Tables: {
-      [_ in never]: never
+      bookings: {
+        Row: {
+          attendee_name: string
+          created_at: string
+          event_id: string
+          id: string
+          ticket_price: number
+          user_id: string
+        }
+        Insert: {
+          attendee_name?: string
+          created_at?: string
+          event_id: string
+          id?: string
+          ticket_price?: number
+          user_id: string
+        }
+        Update: {
+          attendee_name?: string
+          created_at?: string
+          event_id?: string
+          id?: string
+          ticket_price?: number
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "bookings_event_id_fkey"
+            columns: ["event_id"]
+            isOneToOne: false
+            referencedRelation: "events"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "bookings_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      events: {
+        Row: {
+          capacity: number
+          category: string
+          created_at: string
+          description: string
+          event_date: string
+          event_time: string
+          featured: boolean
+          id: string
+          image_url: string
+          location: string
+          organizer_id: string | null
+          organizer_name: string
+          organizer_role: string
+          price: number
+          registered_count: number
+          title: string
+          updated_at: string
+          venue: string
+        }
+        Insert: {
+          capacity: number
+          category: string
+          created_at?: string
+          description: string
+          event_date: string
+          event_time: string
+          featured?: boolean
+          id?: string
+          image_url: string
+          location: string
+          organizer_id?: string | null
+          organizer_name: string
+          organizer_role?: string
+          price?: number
+          registered_count?: number
+          title: string
+          updated_at?: string
+          venue: string
+        }
+        Update: {
+          capacity?: number
+          category?: string
+          created_at?: string
+          description?: string
+          event_date?: string
+          event_time?: string
+          featured?: boolean
+          id?: string
+          image_url?: string
+          location?: string
+          organizer_id?: string | null
+          organizer_name?: string
+          organizer_role?: string
+          price?: number
+          registered_count?: number
+          title?: string
+          updated_at?: string
+          venue?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "events_organizer_id_fkey"
+            columns: ["organizer_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      profiles: {
+        Row: {
+          created_at: string
+          display_name: string
+          id: string
+          updated_at: string
+        }
+        Insert: {
+          created_at?: string
+          display_name: string
+          id: string
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          display_name?: string
+          id?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      user_roles: {
+        Row: {
+          created_at: string
+          role: Database["public"]["Enums"]["app_role"]
+          user_id: string
+        }
+        Insert: {
+          created_at?: string
+          role: Database["public"]["Enums"]["app_role"]
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          role?: Database["public"]["Enums"]["app_role"]
+          user_id?: string
+        }
+        Relationships: []
+      }
     }
     Views: {
       [_ in never]: never
     }
     Functions: {
-      [_ in never]: never
+      has_role: {
+        Args: {
+          _role: Database["public"]["Enums"]["app_role"]
+          _user_id: string
+        }
+        Returns: boolean
+      }
     }
     Enums: {
-      [_ in never]: never
+      app_role: "organizer" | "admin"
     }
     CompositeTypes: {
       [_ in never]: never
@@ -150,6 +307,8 @@ export type CompositeTypes<
 
 export const Constants = {
   public: {
-    Enums: {},
+    Enums: {
+      app_role: ["organizer", "admin"],
+    },
   },
 } as const
