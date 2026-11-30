@@ -25,14 +25,19 @@ function LoginPage() {
     const form = new FormData(event.currentTarget);
     const email = String(form.get("email") ?? "").trim();
     const password = String(form.get("password") ?? "");
-    const { error: signInError } = await supabase.auth.signInWithPassword({ email, password });
-    setSubmitting(false);
-    if (signInError) {
-      setError(signInError.message);
-      return;
+    try {
+      const { error: signInError } = await supabase.auth.signInWithPassword({ email, password });
+      if (signInError) {
+        setError(signInError.message);
+        return;
+      }
+      toast.success("Welcome back.");
+      void navigate({ to: "/my-events" });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Sign-in could not be completed.");
+    } finally {
+      setSubmitting(false);
     }
-    toast.success("Welcome back.");
-    void navigate({ to: "/my-events" });
   }
 
   return (

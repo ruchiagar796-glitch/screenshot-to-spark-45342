@@ -38,26 +38,38 @@ function MyEventsPage() {
     }
     setBookingsLoading(true);
     setBookingsError(null);
-    void supabase.from("bookings").select("*").eq("user_id", currentUser.id).order("created_at", { ascending: false }).then(({ data, error }) => {
-      if (!active) return;
-      setBookings(data ?? []);
-      setBookingsError(error?.message ?? null);
-      setBookingsLoading(false);
-    });
+    void (async () => {
+      try {
+        const { data, error } = await supabase.from("bookings").select("*").eq("user_id", currentUser.id).order("created_at", { ascending: false });
+        if (!active) return;
+        setBookings(data ?? []);
+        setBookingsError(error?.message ?? null);
+        setBookingsLoading(false);
+      } catch (reason) {
+        if (!active) return;
+        setBookingsError(reason instanceof Error ? reason.message : "Your bookings could not be loaded.");
+        setBookingsLoading(false);
+      }
+    })();
     return () => { active = false; };
   }, [authLoading, currentUser]);
 
   async function cancelBooking(booking: Booking) {
     setCancelingId(booking.id);
-    const { error } = await supabase.from("bookings").delete().eq("id", booking.id).select("id").single();
-    setCancelingId(null);
-    if (error) {
-      toast.error(error.message);
-      return;
+    try {
+      const { error } = await supabase.from("bookings").delete().eq("id", booking.id).select("id").single();
+      if (error) {
+        toast.error(error.message);
+        return;
+      }
+      setBookings((items) => items.filter((item) => item.id !== booking.id));
+      await refreshEvents();
+      toast.success("Booking cancelled.");
+    } catch (reason) {
+      toast.error(reason instanceof Error ? reason.message : "The booking could not be cancelled.");
+    } finally {
+      setCancelingId(null);
     }
-    setBookings((items) => items.filter((item) => item.id !== booking.id));
-    await refreshEvents();
-    toast.success("Booking cancelled.");
   }
 
   async function saveProfile(event: FormEvent<HTMLFormElement>) {
@@ -88,14 +100,19 @@ function MyEventsPage() {
       return;
     }
     setPasswordSaving(true);
-    const { error } = await supabase.auth.updateUser({ password: newPassword, current_password: currentPassword });
-    setPasswordSaving(false);
-    if (error) {
-      toast.error(error.message);
-      return;
+    try {
+      const { error } = await supabase.auth.updateUser({ password: newPassword, current_password: currentPassword });
+      if (error) {
+        toast.error(error.message);
+        return;
+      }
+      formElement.reset();
+      toast.success("Password updated.");
+    } catch (reason) {
+      toast.error(reason instanceof Error ? reason.message : "The password could not be updated.");
+    } finally {
+      setPasswordSaving(false);
     }
-    formElement.reset();
-    toast.success("Password updated.");
   }
 
   return (

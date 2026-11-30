@@ -35,23 +35,28 @@ function RegisterPage() {
       return;
     }
 
-    const { data, error: signUpError } = await supabase.auth.signUp({
-      email,
-      password,
-      options: { data: { display_name: displayName }, emailRedirectTo: window.location.origin },
-    });
-    setSubmitting(false);
-    if (signUpError) {
-      setError(signUpError.message);
-      return;
+    try {
+      const { data, error: signUpError } = await supabase.auth.signUp({
+        email,
+        password,
+        options: { data: { display_name: displayName }, emailRedirectTo: window.location.origin },
+      });
+      if (signUpError) {
+        setError(signUpError.message);
+        return;
+      }
+      if (!data.session) {
+        setConfirmationNeeded(true);
+        toast.success("Check your email to confirm your account.");
+        return;
+      }
+      toast.success("Your EventEase account is ready.");
+      void navigate({ to: "/my-events" });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Account registration could not be completed.");
+    } finally {
+      setSubmitting(false);
     }
-    if (!data.session) {
-      setConfirmationNeeded(true);
-      toast.success("Check your email to confirm your account.");
-      return;
-    }
-    toast.success("Your EventEase account is ready.");
-    void navigate({ to: "/my-events" });
   }
 
   return (

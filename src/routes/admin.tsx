@@ -41,17 +41,23 @@ function OrganizerDashboard() {
       return () => { active = false; };
     }
     setBookingsLoading(true);
-    void supabase
-      .from("bookings")
-      .select("id, event_id, attendee_name, ticket_price, created_at")
-      .in("event_id", eventIds)
-      .order("created_at", { ascending: false })
-      .then(({ data, error }) => {
+    void (async () => {
+      try {
+        const { data, error } = await supabase
+          .from("bookings")
+          .select("id, event_id, attendee_name, ticket_price, created_at")
+          .in("event_id", eventIds)
+          .order("created_at", { ascending: false });
         if (!active) return;
         if (error) toast.error(`Bookings could not be loaded: ${error.message}`);
         setBookings(data ?? []);
         setBookingsLoading(false);
-      });
+      } catch (reason) {
+        if (!active) return;
+        toast.error(reason instanceof Error ? reason.message : "Bookings could not be loaded.");
+        setBookingsLoading(false);
+      }
+    })();
     return () => { active = false; };
   }, [authLoading, canManage, eventIds]);
 
@@ -74,15 +80,20 @@ function OrganizerDashboard() {
 
   async function cancelBooking(booking: Booking) {
     setCancellingId(booking.id);
-    const { error } = await supabase.from("bookings").delete().eq("id", booking.id).select("id").single();
-    setCancellingId(null);
-    if (error) {
-      toast.error(error.message);
-      return;
+    try {
+      const { error } = await supabase.from("bookings").delete().eq("id", booking.id).select("id").single();
+      if (error) {
+        toast.error(error.message);
+        return;
+      }
+      setBookings((items) => items.filter((item) => item.id !== booking.id));
+      await refreshEvents();
+      toast.success("Booking cancelled.");
+    } catch (reason) {
+      toast.error(reason instanceof Error ? reason.message : "The booking could not be cancelled.");
+    } finally {
+      setCancellingId(null);
     }
-    setBookings((items) => items.filter((item) => item.id !== booking.id));
-    await refreshEvents();
-    toast.success("Booking cancelled.");
   }
 
   return (

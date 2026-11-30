@@ -77,13 +77,18 @@ export function EventStoreProvider({ children }: { children: ReactNode }) {
   const refreshEvents = useCallback(async () => {
     setEventsLoading(true);
     setEventError(null);
-    const { data, error } = await supabase.from("events").select("*").order("event_date", { ascending: true });
-    if (error) {
-      setEventError(error.message);
-    } else {
-      setEvents((data ?? []).map(fromDatabaseEvent));
+    try {
+      const { data, error } = await supabase.from("events").select("*").order("event_date", { ascending: true });
+      if (error) {
+        setEventError(error.message);
+      } else {
+        setEvents((data ?? []).map(fromDatabaseEvent));
+      }
+    } catch (reason) {
+      setEventError(reason instanceof Error ? reason.message : "Events could not be loaded.");
+    } finally {
+      setEventsLoading(false);
     }
-    setEventsLoading(false);
   }, []);
 
   useEffect(() => {
@@ -100,6 +105,11 @@ export function EventStoreProvider({ children }: { children: ReactNode }) {
       if (!active) return;
       setAuthUser(result.user);
       if (!result.user) setAuthLoading(false);
+    }).catch(() => {
+      if (!active) return;
+      setAuthUser(null);
+      setCurrentUser(null);
+      setAuthLoading(false);
     });
 
     return () => {
@@ -133,6 +143,18 @@ export function EventStoreProvider({ children }: { children: ReactNode }) {
         email: authUser.email ?? "",
         isOrganizer: roles.some((role) => role.role === "organizer"),
         isAdmin: roles.some((role) => role.role === "admin"),
+      });
+      setAuthLoading(false);
+    }).catch(() => {
+      if (!active) return;
+      const metadataName = authUser.user_metadata["display_name"];
+      const fallbackName = authUser.email?.split("@")[0] || "EventEase member";
+      setCurrentUser({
+        id: authUser.id,
+        name: typeof metadataName === "string" ? metadataName : fallbackName,
+        email: authUser.email ?? "",
+        isOrganizer: false,
+        isAdmin: false,
       });
       setAuthLoading(false);
     });

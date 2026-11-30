@@ -36,19 +36,25 @@ function EventDetailsPage() {
       };
     }
     setBookingLoading(true);
-    void supabase
-      .from("bookings")
-      .select("id")
-      .eq("event_id", event.id)
-      .eq("user_id", currentUser.id)
-      .limit(1)
-      .maybeSingle()
-      .then(({ data, error }) => {
+    void (async () => {
+      try {
+        const { data, error } = await supabase
+          .from("bookings")
+          .select("id")
+          .eq("event_id", event.id)
+          .eq("user_id", currentUser.id)
+          .limit(1)
+          .maybeSingle();
         if (!active) return;
         setBooked(Boolean(data));
         setBookingError(error?.message ?? null);
         setBookingLoading(false);
-      });
+      } catch (reason) {
+        if (!active) return;
+        setBookingError(reason instanceof Error ? reason.message : "Booking status could not be checked.");
+        setBookingLoading(false);
+      }
+    })();
     return () => {
       active = false;
     };
@@ -58,15 +64,20 @@ function EventDetailsPage() {
     if (!currentUser || !event) return;
     setBookingPending(true);
     setBookingError(null);
-    const { error } = await supabase.from("bookings").insert({ event_id: event.id, user_id: currentUser.id }).select("id").single();
-    setBookingPending(false);
-    if (error) {
-      setBookingError(error.message);
-      return;
+    try {
+      const { error } = await supabase.from("bookings").insert({ event_id: event.id, user_id: currentUser.id }).select("id").single();
+      if (error) {
+        setBookingError(error.message);
+        return;
+      }
+      setBooked(true);
+      await refreshEvents();
+      toast.success("Your place is booked.");
+    } catch (reason) {
+      setBookingError(reason instanceof Error ? reason.message : "Your booking could not be completed.");
+    } finally {
+      setBookingPending(false);
     }
-    setBooked(true);
-    await refreshEvents();
-    toast.success("Your place is booked.");
   }
 
   return (
