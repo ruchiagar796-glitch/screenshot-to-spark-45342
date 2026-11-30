@@ -14,4 +14,22 @@ describe("App routing", () => {
 
     expect(matches.at(-1)?.routeId).not.toBe(rootRouteId);
   });
+
+  it.each([
+    ["/explore", "/explore"],
+    ["/about", "/about"],
+    ["/contact", "/contact"],
+    ["/login", "/login"],
+    ["/register", "/register"],
+    ["/my-events", "/my-events"],
+    ["/events/future-forward-summit", "/events/$eventId"],
+    ["/admin", "/admin"],
+    ["/admin/events/new", "/admin/events/new"],
+    ["/admin/events/event-123/edit", "/admin/events/$eventId/edit"],
+  ])("matches %s to a registered page", (pathname, routeId) => {
+    const router = createRouter({ routeTree, context: { queryClient: new QueryClient() } });
+    const matches = router.matchRoutes(pathname);
+
+    expect(matches.at(-1)?.routeId).toBe(routeId);
+  });
 });

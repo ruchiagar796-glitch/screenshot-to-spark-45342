@@ -30,9 +30,15 @@ export type EventItem = {
   registeredCount: number;
   organizer: string;
   organizerRole: string;
+  organizerId?: string;
   image: string;
   featured?: boolean;
 };
+
+export type EventDraft = Pick<
+  EventItem,
+  "title" | "category" | "description" | "date" | "time" | "location" | "venue" | "price" | "capacity" | "image" | "featured"
+>;
 
 export type EventFilters = {
   query?: string;
@@ -50,6 +56,9 @@ const photos = {
   sports: sportsPhoto.url,
   workshop: workshopPhoto.url,
 };
+
+export const DEFAULT_EVENT_IMAGE = photos.hero;
+export const EVENT_HERO_IMAGE = photos.hero;
 
 export const SEED_EVENTS: EventItem[] = [
   {

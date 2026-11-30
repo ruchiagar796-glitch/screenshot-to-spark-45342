@@ -1,8 +1,10 @@
 import { useState, type ReactNode } from "react";
-import { CalendarDays, ChevronDown, Compass, Menu, UserRound, X } from "lucide-react";
+import { CalendarDays, ChevronDown, Compass, LogOut, Menu, UserRound, X } from "lucide-react";
 import { Link, useRouterState } from "@tanstack/react-router";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { supabase } from "@/integrations/supabase/client";
 import { useEventStore } from "@/lib/event-store";
 
 const primaryLinks = [
@@ -30,7 +32,14 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
 function SiteHeader() {
   const [menuOpen, setMenuOpen] = useState(false);
   const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const { currentUser } = useEventStore();
+  const { currentUser, authLoading } = useEventStore();
+
+  async function handleSignOut() {
+    const { error } = await supabase.auth.signOut();
+    setMenuOpen(false);
+    if (error) toast.error(error.message);
+    else toast.success("You are signed out.");
+  }
 
   return (
     <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur">
@@ -51,15 +60,23 @@ function SiteHeader() {
           })}
         </nav>
         <div className="hidden items-center gap-3 md:flex">
-          {currentUser ? (
+          {authLoading ? (
+            <span className="h-8 w-20 animate-pulse rounded-md bg-muted" aria-label="Loading account" />
+          ) : currentUser ? (
             <>
+              {currentUser.isOrganizer || currentUser.isAdmin ? (
+                <Button asChild size="sm" variant="ghost"><Link to="/admin">Organizer dashboard</Link></Button>
+              ) : null}
               <Link to="/my-events" className="inline-flex items-center gap-2 text-sm font-semibold text-foreground">
                 <UserRound className="size-4 text-brand" />
                 <span className="max-w-28 truncate">{currentUser.name.split(" ")[0]}</span>
                 <ChevronDown className="size-3.5 text-muted-foreground" />
               </Link>
               <Button asChild size="sm" variant="outline">
-                <Link to="/my-events">My events</Link>
+                <Link to="/my-events">My bookings</Link>
+              </Button>
+              <Button type="button" size="icon" variant="ghost" aria-label="Log out" title="Log out" onClick={handleSignOut}>
+                <LogOut className="size-4" />
               </Button>
             </>
           ) : (
@@ -97,10 +114,22 @@ function SiteHeader() {
               </Link>
             ))}
             <div className="flex gap-3 py-3">
-              {currentUser ? (
-                <Button asChild size="sm" className="w-full">
-                  <Link to="/my-events" onClick={() => setMenuOpen(false)}>My events</Link>
-                </Button>
+              {authLoading ? (
+                <span className="h-9 w-full animate-pulse rounded-md bg-muted" aria-label="Loading account" />
+              ) : currentUser ? (
+                <div className="grid w-full gap-2">
+                  {(currentUser.isOrganizer || currentUser.isAdmin) && (
+                    <Button asChild size="sm" variant="outline" className="w-full">
+                      <Link to="/admin" onClick={() => setMenuOpen(false)}>Organizer dashboard</Link>
+                    </Button>
+                  )}
+                  <Button asChild size="sm" className="w-full">
+                    <Link to="/my-events" onClick={() => setMenuOpen(false)}>My bookings</Link>
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" className="w-full" onClick={handleSignOut}>
+                    <LogOut className="mr-2 size-4" /> Log out
+                  </Button>
+                </div>
               ) : (
                 <>
                   <Button asChild variant="outline" className="flex-1">
