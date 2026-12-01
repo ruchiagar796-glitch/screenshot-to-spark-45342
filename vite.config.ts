@@ -9,6 +9,9 @@
 // You can pass additional config via defineConfig({ vite: { ... }, etc... }) if needed.
 import { defineConfig } from "@lovable.dev/vite-tanstack-config";
 
+// Ensure local `vite dev` proxies `/__l5e/assets-v1/*` event cover images from the hosted app.
+process.env["LOVABLE_PREVIEW_HOST"] ??= "screenshot-to-spark-45342.lovable.app";
+
 export default defineConfig({
   tanstackStart: {
     // Redirect TanStack Start's bundled server entry to src/server.ts (our SSR error wrapper).
