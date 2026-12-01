@@ -23,6 +23,7 @@ export type Database = {
           ticket_price: number
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           attendee_name?: string
           created_at?: string
@@ -77,6 +78,7 @@ export type Database = {
           updated_at: string
           venue: string
         }
+        ComputedFields: never
         Insert: {
           capacity: number
           category: string
@@ -134,6 +136,7 @@ export type Database = {
           id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           display_name: string
@@ -154,6 +157,7 @@ export type Database = {
           role: Database["public"]["Enums"]["app_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           role: Database["public"]["Enums"]["app_role"]
@@ -180,7 +184,7 @@ export type Database = {
       }
     }
     Enums: {
-      app_role: "organizer" | "admin"
+      app_role: "organizer" | "admin" | "attendee"
     }
     CompositeTypes: {
       [_ in never]: never
@@ -308,7 +312,7 @@ export type CompositeTypes<
 export const Constants = {
   public: {
     Enums: {
-      app_role: ["organizer", "admin"],
+      app_role: ["organizer", "admin", "attendee"],
     },
   },
 } as const

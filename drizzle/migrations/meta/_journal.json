@@ -8,6 +8,20 @@
       "when": 1795938328844,
       "tag": "0000_eventease_accounts_events_bookings",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796161524165,
+      "tag": "0001_add_attendee_role",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796161550160,
+      "tag": "0002_fix_eventease_signup_profiles_and_roles",
+      "breakpoints": true
     }
   ]
 }
