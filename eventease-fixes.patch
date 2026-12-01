@@ -1,0 +1,1049 @@
+From b87949b6dca69ea5dbf79d9a2c112a6cece83887 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 19:37:19 +0000
+Subject: [PATCH] Fix localhost crash, self-host images, add Storage uploads,
+ organizer opt-in, safe migration 0001
+
+---
+ .env.example                                  |  18 ++
+ .gitignore                                    |   9 +
+ .../migrations/0001_images_storage_roles.sql  | 173 ++++++++++++++++++
+ drizzle/migrations/meta/_journal.json         |   7 +
+ public/images/eventease-culture.svg           |   8 +
+ public/images/eventease-fallback.svg          |   8 +
+ public/images/eventease-hero.svg              |   8 +
+ public/images/eventease-music.svg             |   8 +
+ public/images/eventease-sports.svg            |   8 +
+ public/images/eventease-tech.svg              |   8 +
+ public/images/eventease-workshop.svg          |   8 +
+ src/components/eventease/app-shell.tsx        |  23 ++-
+ src/components/eventease/event-card.tsx       |   3 +-
+ src/components/eventease/event-form.tsx       |  49 ++++-
+ src/components/eventease/event-image.tsx      |  27 +++
+ src/integrations/supabase/types.ts            |  12 ++
+ src/lib/event-data.ts                         |  54 ++++--
+ src/lib/event-images.ts                       |  29 +++
+ src/lib/event-store.tsx                       |  51 +++++-
+ src/lib/supabase-config.ts                    |  18 ++
+ src/routes/admin.tsx                          |   3 +-
+ src/routes/events.$eventId.tsx                |   3 +-
+ src/routes/explore.tsx                        |  11 +-
+ src/routes/index.tsx                          |   3 +-
+ src/routes/my-events.tsx                      |  29 ++-
+ src/test/images-and-config.test.tsx           |  57 ++++++
+ 26 files changed, 591 insertions(+), 44 deletions(-)
+ create mode 100644 .env.example
+ create mode 100644 drizzle/migrations/0001_images_storage_roles.sql
+ create mode 100644 public/images/eventease-culture.svg
+ create mode 100644 public/images/eventease-fallback.svg
+ create mode 100644 public/images/eventease-hero.svg
+ create mode 100644 public/images/eventease-music.svg
+ create mode 100644 public/images/eventease-sports.svg
+ create mode 100644 public/images/eventease-tech.svg
+ create mode 100644 public/images/eventease-workshop.svg
+ create mode 100644 src/components/eventease/event-image.tsx
+ create mode 100644 src/lib/event-images.ts
+ create mode 100644 src/lib/supabase-config.ts
+ create mode 100644 src/test/images-and-config.test.tsx
+
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..76bb230
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,18 @@
++# Copy to .env.local (git-ignored) for local work. In Vercel, add the same names under
++# Project Settings -> Environment Variables (Production, Preview and Development), then redeploy.
++# Values come from Supabase Dashboard -> Project Settings -> API. NEVER commit real values.
++
++# --- Required: browser + server-rendered pages (baked in at build time) ---
++VITE_SUPABASE_URL=https://YOUR-PROJECT-REF.supabase.co
++VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_xxxxxxxxxxxxxxxx
++
++# --- Recommended: server-side fallback used during SSR (same values as above) ---
++SUPABASE_URL=https://YOUR-PROJECT-REF.supabase.co
++SUPABASE_PUBLISHABLE_KEY=sb_publishable_xxxxxxxxxxxxxxxx
++
++# --- Optional / not read by the app code ---
++# VITE_SUPABASE_PROJECT_ID=YOUR-PROJECT-REF
++
++# --- Never set these in VITE_ variables or commit them ---
++# SUPABASE_SERVICE_ROLE_KEY   (bypasses RLS; only for trusted server code. The app does not use it)
++# LOVABLE_DB_MIGRATION_URL    (only for drizzle-kit migrations from your own machine)
+diff --git a/.gitignore b/.gitignore
+index c98e78f..2abe762 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -34,3 +34,12 @@ dist-ssr
+ .env
+ .env.*
+ !.env.example
++
++# Secrets and local config (keep .env.example only)
++.env.local
++.env.*.local
++*.pem
++*.key
++.vercel
++supabase/.temp
++supabase/.branches
+diff --git a/drizzle/migrations/0001_images_storage_roles.sql b/drizzle/migrations/0001_images_storage_roles.sql
+new file mode 100644
+index 0000000..78d5685
+--- /dev/null
++++ b/drizzle/migrations/0001_images_storage_roles.sql
+@@ -0,0 +1,173 @@
++-- EventEase migration 0001: self-hosted images, Supabase Storage uploads, display-name fix, role management.
++-- Backward compatible and idempotent: no tables are dropped, no users or events are deleted.
++-- Apply in the Supabase SQL Editor (or your migration pipeline) on the EXISTING project.
++
++-- ---------------------------------------------------------------------------
++-- 1. Images: replace the Lovable-hosted path allow-list with a safe pattern check
++-- ---------------------------------------------------------------------------
++DO $$
++DECLARE c record;
++BEGIN
++  FOR c IN
++    SELECT conname FROM pg_constraint
++    WHERE conrelid = 'public.events'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) ILIKE '%image_url%'
++  LOOP
++    EXECUTE format('ALTER TABLE public.events DROP CONSTRAINT %I', c.conname);
++  END LOOP;
++END;
++$$;
++
++-- Existing rows keep their picture: map each old /__l5e/ asset to the bundled copy in /public/images.
++UPDATE public.events SET image_url = CASE
++  WHEN image_url LIKE '%eventease-tech.%'     THEN '/images/eventease-tech.svg'
++  WHEN image_url LIKE '%eventease-music.%'    THEN '/images/eventease-music.svg'
++  WHEN image_url LIKE '%eventease-culture.%'  THEN '/images/eventease-culture.svg'
++  WHEN image_url LIKE '%eventease-sports.%'   THEN '/images/eventease-sports.svg'
++  WHEN image_url LIKE '%eventease-workshop.%' THEN '/images/eventease-workshop.svg'
++  ELSE '/images/eventease-hero.svg'
++END
++WHERE image_url LIKE '/__l5e/%';
++
++-- Allowed values: bundled images, or a public object in the event-images Storage bucket.
++ALTER TABLE public.events ADD CONSTRAINT events_image_url_check CHECK (
++  image_url ~ '^/images/[A-Za-z0-9._-]+$'
++  OR image_url ~ '^https://[A-Za-z0-9.-]+/storage/v1/object/public/event-images/[A-Za-z0-9._/-]+$'
++);
++
++-- ---------------------------------------------------------------------------
++-- 2. Supabase Storage bucket for organizer uploads (public read, restricted write)
++-- ---------------------------------------------------------------------------
++INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
++VALUES ('event-images', 'event-images', true, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp'])
++ON CONFLICT (id) DO UPDATE
++  SET public = true, file_size_limit = EXCLUDED.file_size_limit, allowed_mime_types = EXCLUDED.allowed_mime_types;
++
++DROP POLICY IF EXISTS "Event images are publicly readable" ON storage.objects;
++CREATE POLICY "Event images are publicly readable" ON storage.objects
++  FOR SELECT TO anon, authenticated USING (bucket_id = 'event-images');
++
++-- Organizers/admins may upload only into their own folder: <user-id>/<file>
++DROP POLICY IF EXISTS "Organizers can upload event images to their folder" ON storage.objects;
++CREATE POLICY "Organizers can upload event images to their folder" ON storage.objects
++  FOR INSERT TO authenticated WITH CHECK (
++    bucket_id = 'event-images'
++    AND (storage.foldername(name))[1] = (SELECT auth.uid())::text
++    AND (
++      (SELECT public.has_role((SELECT auth.uid()), 'organizer'::public.app_role))
++      OR (SELECT public.has_role((SELECT auth.uid()), 'admin'::public.app_role))
++    )
++  );
++
++DROP POLICY IF EXISTS "Owners and admins can update event images" ON storage.objects;
++CREATE POLICY "Owners and admins can update event images" ON storage.objects
++  FOR UPDATE TO authenticated
++  USING (bucket_id = 'event-images' AND ((storage.foldername(name))[1] = (SELECT auth.uid())::text OR (SELECT public.has_role((SELECT auth.uid()), 'admin'::public.app_role))))
++  WITH CHECK (bucket_id = 'event-images' AND ((storage.foldername(name))[1] = (SELECT auth.uid())::text OR (SELECT public.has_role((SELECT auth.uid()), 'admin'::public.app_role))));
++
++DROP POLICY IF EXISTS "Owners and admins can delete event images" ON storage.objects;
++CREATE POLICY "Owners and admins can delete event images" ON storage.objects
++  FOR DELETE TO authenticated
++  USING (bucket_id = 'event-images' AND ((storage.foldername(name))[1] = (SELECT auth.uid())::text OR (SELECT public.has_role((SELECT auth.uid()), 'admin'::public.app_role))));
++
++-- ---------------------------------------------------------------------------
++-- 3. Registration: honour the display name typed on the sign-up form
++--    (the app sends metadata key "display_name"; the old trigger only read "full_name").
++--    Existing profiles are NOT changed. The organizer-by-email logic is kept as it was.
++-- ---------------------------------------------------------------------------
++CREATE OR REPLACE FUNCTION public.handle_eventease_auth_user()
++RETURNS trigger
++LANGUAGE plpgsql
++SECURITY DEFINER
++SET search_path = public
++AS $$
++DECLARE
++  account_name text;
++BEGIN
++  IF TG_OP = 'INSERT' THEN
++    account_name := left(coalesce(
++      nullif(btrim(NEW.raw_user_meta_data ->> 'display_name'), ''),
++      nullif(btrim(NEW.raw_user_meta_data ->> 'full_name'), ''),
++      nullif(split_part(coalesce(NEW.email, ''), '@', 1), ''),
++      'EventEase member'), 100);
++    INSERT INTO public.profiles (id, display_name)
++    VALUES (NEW.id, account_name)
++    ON CONFLICT (id) DO NOTHING;
++    IF NEW.email_confirmed_at IS NOT NULL AND lower(NEW.email) = 'ruchi796@gmail.com' THEN
++      INSERT INTO public.user_roles (user_id, role) VALUES (NEW.id, 'organizer'::public.app_role) ON CONFLICT DO NOTHING;
++      UPDATE public.events SET organizer_id = NEW.id WHERE organizer_id IS NULL;
++    END IF;
++    RETURN NEW;
++  END IF;
++
++  IF NEW.email_confirmed_at IS NOT NULL
++    AND lower(NEW.email) = 'ruchi796@gmail.com'
++    AND OLD.email_confirmed_at IS DISTINCT FROM NEW.email_confirmed_at THEN
++    INSERT INTO public.user_roles (user_id, role) VALUES (NEW.id, 'organizer'::public.app_role) ON CONFLICT DO NOTHING;
++    UPDATE public.events SET organizer_id = NEW.id WHERE organizer_id IS NULL;
++  END IF;
++  RETURN NEW;
++END;
++$$;
++
++-- ---------------------------------------------------------------------------
++-- 4. Roles: attendee = signed-in user with no role. Organizer opt-in + admin-managed roles.
++-- ---------------------------------------------------------------------------
++-- Any signed-in user with a confirmed email may opt in to organizing events (remove this function
++-- if you prefer organizers to be approved by an admin only).
++CREATE OR REPLACE FUNCTION public.become_organizer()
++RETURNS void
++LANGUAGE plpgsql
++SECURITY DEFINER
++SET search_path = public
++AS $$
++DECLARE
++  uid uuid := auth.uid();
++BEGIN
++  IF uid IS NULL THEN
++    RAISE EXCEPTION 'Sign in first';
++  END IF;
++  IF NOT EXISTS (SELECT 1 FROM auth.users WHERE id = uid AND email_confirmed_at IS NOT NULL) THEN
++    RAISE EXCEPTION 'Confirm your email address first';
++  END IF;
++  INSERT INTO public.user_roles (user_id, role) VALUES (uid, 'organizer'::public.app_role) ON CONFLICT DO NOTHING;
++END;
++$$;
++REVOKE ALL ON FUNCTION public.become_organizer() FROM PUBLIC, anon;
++GRANT EXECUTE ON FUNCTION public.become_organizer() TO authenticated;
++
++-- Admin-only: grant or revoke a role by email. Call with supabase.rpc('admin_set_role', {...}).
++CREATE OR REPLACE FUNCTION public.admin_set_role(target_email text, target_role public.app_role, make_member boolean)
++RETURNS void
++LANGUAGE plpgsql
++SECURITY DEFINER
++SET search_path = public
++AS $$
++DECLARE
++  target_id uuid;
++BEGIN
++  IF NOT public.has_role(auth.uid(), 'admin'::public.app_role) THEN
++    RAISE EXCEPTION 'Only admins can change roles';
++  END IF;
++  SELECT id INTO target_id FROM auth.users WHERE lower(email) = lower(target_email);
++  IF target_id IS NULL THEN
++    RAISE EXCEPTION 'No user with that email';
++  END IF;
++  IF make_member THEN
++    INSERT INTO public.user_roles (user_id, role) VALUES (target_id, target_role) ON CONFLICT DO NOTHING;
++  ELSE
++    IF target_id = auth.uid() AND target_role = 'admin'::public.app_role THEN
++      RAISE EXCEPTION 'You cannot remove your own admin role';
++    END IF;
++    DELETE FROM public.user_roles WHERE user_id = target_id AND role = target_role;
++  END IF;
++END;
++$$;
++REVOKE ALL ON FUNCTION public.admin_set_role(text, public.app_role, boolean) FROM PUBLIC, anon;
++GRANT EXECUTE ON FUNCTION public.admin_set_role(text, public.app_role, boolean) TO authenticated;
++
++-- ---------------------------------------------------------------------------
++-- ONE-TIME ADMIN BOOTSTRAP (run manually in the SQL Editor, replacing the email; do NOT commit your email):
++--   INSERT INTO public.user_roles (user_id, role)
++--   SELECT id, 'admin'::public.app_role FROM auth.users WHERE lower(email) = lower('YOU@example.com')
++--   ON CONFLICT DO NOTHING;
++-- ---------------------------------------------------------------------------
+diff --git a/drizzle/migrations/meta/_journal.json b/drizzle/migrations/meta/_journal.json
+index 2462942..57e63e9 100644
+--- a/drizzle/migrations/meta/_journal.json
++++ b/drizzle/migrations/meta/_journal.json
+@@ -8,6 +8,13 @@
+       "when": 1795938328844,
+       "tag": "0000_eventease_accounts_events_bookings",
+       "breakpoints": true
++    },
++    {
++      "idx": 1,
++      "version": "7",
++      "when": 1796086000000,
++      "tag": "0001_images_storage_roles",
++      "breakpoints": true
+     }
+   ]
+ }
+diff --git a/public/images/eventease-culture.svg b/public/images/eventease-culture.svg
+new file mode 100644
+index 0000000..916e901
+--- /dev/null
++++ b/public/images/eventease-culture.svg
+@@ -0,0 +1,8 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="Lanterns and arches at a cultural festival">
++<defs>
++<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f08a24"/><stop offset="1" stop-color="#7a1f3d"/></linearGradient>
++<radialGradient id="glow" cx=".75" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
++</defs>
++<rect width="1600" height="1000" fill="url(#bg)"/><rect width="1600" height="1000" fill="url(#glow)"/>
++<path d="M120 1000 V560 a130 130 0 0 1 260 0 V1000z" fill="#7a1f3d" opacity=".85"/><path d="M520 1000 V560 a110 110 0 0 1 220 0 V1000z" fill="#c1440e" opacity=".85"/><path d="M880 1000 V560 a140 140 0 0 1 280 0 V1000z" fill="#7a1f3d" opacity=".85"/><path d="M1280 1000 V560 a120 120 0 0 1 240 0 V1000z" fill="#c1440e" opacity=".85"/><line x1="200" y1="0" x2="200" y2="200" stroke="#fff" stroke-opacity=".5" stroke-width="3"/><ellipse cx="200" cy="250" rx="42" ry="58" fill="#ffd166"/><rect x="186" y="192" width="28" height="14" fill="#fff" opacity=".7"/><line x1="420" y1="0" x2="420" y2="300" stroke="#fff" stroke-opacity=".5" stroke-width="3"/><ellipse cx="420" cy="350" rx="42" ry="58" fill="#ff6b6b"/><rect x="406" y="292" width="28" height="14" fill="#fff" opacity=".7"/><line x1="660" y1="0" x2="660" y2="180" stroke="#fff" stroke-opacity=".5" stroke-width="3"/><ellipse cx="660" cy="230" rx="42" ry="58" fill="#ffd166"/><rect x="646" y="172" width="28" height="14" fill="#fff" opacity=".7"/><line x1="900" y1="0" x2="900" y2="320" stroke="#fff" stroke-opacity=".5" stroke-width="3"/><ellipse cx="900" cy="370" rx="42" ry="58" fill="#ff6b6b"/><rect x="886" y="312" width="28" height="14" fill="#fff" opacity=".7"/><line x1="1120" y1="0" x2="1120" y2="210" stroke="#fff" stroke-opacity=".5" stroke-width="3"/><ellipse cx="1120" cy="260" rx="42" ry="58" fill="#ffd166"/><rect x="1106" y="202" width="28" height="14" fill="#fff" opacity=".7"/><line x1="1360" y1="0" x2="1360" y2="300" stroke="#fff" stroke-opacity=".5" stroke-width="3"/><ellipse cx="1360" cy="350" rx="42" ry="58" fill="#ff6b6b"/><rect x="1346" y="292" width="28" height="14" fill="#fff" opacity=".7"/><circle cx="800" cy="720" r="110" fill="#ffd166"/><circle cx="800" cy="720" r="70" fill="#f08a24"/><circle cx="188" cy="315" r="8.6" fill="#fff" opacity="0.4"/><circle cx="1339" cy="130" r="7.8" fill="#fff" opacity="0.4"/><circle cx="211" cy="662" r="8.1" fill="#fff" opacity="0.4"/><circle cx="176" cy="310" r="8.2" fill="#fff" opacity="0.4"/><circle cx="969" cy="51" r="5.0" fill="#fff" opacity="0.4"/><circle cx="1172" cy="467" r="8.6" fill="#fff" opacity="0.4"/><circle cx="588" cy="676" r="3.8" fill="#fff" opacity="0.4"/><circle cx="1119" cy="766" r="4.4" fill="#fff" opacity="0.4"/><circle cx="264" cy="205" r="4.6" fill="#fff" opacity="0.4"/><circle cx="410" cy="246" r="8.6" fill="#fff" opacity="0.4"/><circle cx="1327" cy="352" r="6.2" fill="#fff" opacity="0.4"/><circle cx="461" cy="336" r="5.7" fill="#fff" opacity="0.4"/><circle cx="1416" cy="222" r="4.6" fill="#fff" opacity="0.4"/><circle cx="77" cy="296" r="3.2" fill="#fff" opacity="0.4"/><circle cx="77" cy="790" r="6.0" fill="#fff" opacity="0.4"/><circle cx="428" cy="566" r="5.8" fill="#fff" opacity="0.4"/><circle cx="955" cy="148" r="6.9" fill="#fff" opacity="0.4"/><circle cx="1371" cy="482" r="6.9" fill="#fff" opacity="0.4"/><circle cx="1158" cy="894" r="8.3" fill="#fff" opacity="0.4"/><circle cx="1077" cy="355" r="7.1" fill="#fff" opacity="0.4"/><circle cx="510" cy="390" r="4.2" fill="#fff" opacity="0.4"/><circle cx="1487" cy="786" r="6.8" fill="#fff" opacity="0.4"/><circle cx="868" cy="395" r="8.9" fill="#fff" opacity="0.4"/><circle cx="305" cy="54" r="3.4" fill="#fff" opacity="0.4"/><circle cx="1557" cy="940" r="4.5" fill="#fff" opacity="0.4"/><circle cx="374" cy="96" r="3.5" fill="#fff" opacity="0.4"/><circle cx="820" cy="931" r="6.0" fill="#fff" opacity="0.4"/><circle cx="617" cy="653" r="4.5" fill="#fff" opacity="0.4"/><circle cx="640" cy="86" r="5.8" fill="#fff" opacity="0.4"/><circle cx="362" cy="315" r="5.7" fill="#fff" opacity="0.4"/><circle cx="579" cy="412" r="8.8" fill="#fff" opacity="0.4"/><circle cx="1160" cy="371" r="4.5" fill="#fff" opacity="0.4"/><circle cx="673" cy="263" r="5.1" fill="#fff" opacity="0.4"/><circle cx="42" cy="383" r="5.3" fill="#fff" opacity="0.4"/><circle cx="1012" cy="325" r="6.0" fill="#fff" opacity="0.4"/><circle cx="451" cy="294" r="6.0" fill="#fff" opacity="0.4"/><circle cx="50" cy="133" r="4.6" fill="#fff" opacity="0.4"/><circle cx="223" cy="187" r="5.4" fill="#fff" opacity="0.4"/><circle cx="125" cy="443" r="3.1" fill="#fff" opacity="0.4"/><circle cx="663" cy="684" r="4.4" fill="#fff" opacity="0.4"/>
++</svg>
+\ No newline at end of file
+diff --git a/public/images/eventease-fallback.svg b/public/images/eventease-fallback.svg
+new file mode 100644
+index 0000000..1cdc01f
+--- /dev/null
++++ b/public/images/eventease-fallback.svg
+@@ -0,0 +1,8 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="EventEase event placeholder">
++<defs>
++<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
++<radialGradient id="glow" cx=".75" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
++</defs>
++<rect width="1600" height="1000" fill="url(#bg)"/><rect width="1600" height="1000" fill="url(#glow)"/>
++<g fill="#fff" opacity=".9"><rect x="560" y="300" width="480" height="400" rx="30"/><rect x="560" y="300" width="480" height="110" rx="30" fill="#f43f5e"/><rect x="640" y="250" width="30" height="90" rx="12" fill="#fff"/><rect x="930" y="250" width="30" height="90" rx="12" fill="#fff"/></g><g fill="#c7d2fe"><rect x="610" y="450" width="75" height="65" rx="10"/><rect x="715" y="450" width="75" height="65" rx="10"/><rect x="820" y="450" width="75" height="65" rx="10"/><rect x="925" y="450" width="75" height="65" rx="10"/><rect x="610" y="545" width="75" height="65" rx="10"/><rect x="715" y="545" width="75" height="65" rx="10"/><rect x="820" y="545" width="75" height="65" rx="10"/><rect x="925" y="545" width="75" height="65" rx="10"/></g>
++</svg>
+\ No newline at end of file
+diff --git a/public/images/eventease-hero.svg b/public/images/eventease-hero.svg
+new file mode 100644
+index 0000000..2f09b2f
+--- /dev/null
++++ b/public/images/eventease-hero.svg
+@@ -0,0 +1,8 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="People gathered at an evening event under string lights">
++<defs>
++<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a59"/><stop offset="1" stop-color="#5b2a86"/></linearGradient>
++<radialGradient id="glow" cx=".75" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
++</defs>
++<rect width="1600" height="1000" fill="url(#bg)"/><rect width="1600" height="1000" fill="url(#glow)"/>
++<circle cx="703" cy="194" r="5.4" fill="#fff" opacity="0.35"/><circle cx="138" cy="114" r="7.9" fill="#fff" opacity="0.35"/><circle cx="232" cy="414" r="6.5" fill="#fff" opacity="0.35"/><circle cx="1079" cy="259" r="3.2" fill="#fff" opacity="0.35"/><circle cx="928" cy="468" r="3.4" fill="#fff" opacity="0.35"/><circle cx="225" cy="604" r="5.5" fill="#fff" opacity="0.35"/><circle cx="1198" cy="166" r="8.7" fill="#fff" opacity="0.35"/><circle cx="1331" cy="682" r="6.5" fill="#fff" opacity="0.35"/><circle cx="166" cy="630" r="6.5" fill="#fff" opacity="0.35"/><circle cx="141" cy="266" r="3.3" fill="#fff" opacity="0.35"/><circle cx="312" cy="336" r="5.5" fill="#fff" opacity="0.35"/><circle cx="1147" cy="160" r="6.4" fill="#fff" opacity="0.35"/><circle cx="1187" cy="875" r="7.1" fill="#fff" opacity="0.35"/><circle cx="251" cy="635" r="6.4" fill="#fff" opacity="0.35"/><circle cx="424" cy="421" r="3.6" fill="#fff" opacity="0.35"/><circle cx="1498" cy="104" r="6.4" fill="#fff" opacity="0.35"/><circle cx="1307" cy="250" r="6.0" fill="#fff" opacity="0.35"/><circle cx="1128" cy="477" r="7.7" fill="#fff" opacity="0.35"/><circle cx="993" cy="639" r="8.5" fill="#fff" opacity="0.35"/><circle cx="780" cy="346" r="4.5" fill="#fff" opacity="0.35"/><circle cx="408" cy="755" r="7.7" fill="#fff" opacity="0.35"/><circle cx="207" cy="628" r="4.8" fill="#fff" opacity="0.35"/><circle cx="1053" cy="936" r="5.1" fill="#fff" opacity="0.35"/><circle cx="959" cy="334" r="6.7" fill="#fff" opacity="0.35"/><circle cx="189" cy="160" r="6.1" fill="#fff" opacity="0.35"/><circle cx="377" cy="815" r="5.1" fill="#fff" opacity="0.35"/><circle cx="1041" cy="471" r="3.2" fill="#fff" opacity="0.35"/><circle cx="1408" cy="119" r="7.6" fill="#fff" opacity="0.35"/><circle cx="1213" cy="848" r="8.3" fill="#fff" opacity="0.35"/><circle cx="682" cy="388" r="7.2" fill="#fff" opacity="0.35"/><circle cx="1257" cy="548" r="6.5" fill="#fff" opacity="0.35"/><circle cx="974" cy="110" r="8.0" fill="#fff" opacity="0.35"/><circle cx="592" cy="525" r="7.2" fill="#fff" opacity="0.35"/><circle cx="173" cy="102" r="7.4" fill="#fff" opacity="0.35"/><circle cx="674" cy="702" r="6.5" fill="#fff" opacity="0.35"/><circle cx="1435" cy="881" r="5.7" fill="#fff" opacity="0.35"/><circle cx="1507" cy="435" r="8.3" fill="#fff" opacity="0.35"/><circle cx="750" cy="63" r="8.6" fill="#fff" opacity="0.35"/><circle cx="767" cy="212" r="6.7" fill="#fff" opacity="0.35"/><circle cx="1051" cy="100" r="4.3" fill="#fff" opacity="0.35"/><circle cx="628" cy="172" r="7.4" fill="#fff" opacity="0.35"/><circle cx="854" cy="440" r="8.5" fill="#fff" opacity="0.35"/><circle cx="1056" cy="122" r="4.0" fill="#fff" opacity="0.35"/><circle cx="862" cy="602" r="4.7" fill="#fff" opacity="0.35"/><circle cx="320" cy="878" r="5.6" fill="#fff" opacity="0.35"/><circle cx="1166" cy="325" r="7.2" fill="#fff" opacity="0.35"/><circle cx="774" cy="739" r="8.3" fill="#fff" opacity="0.35"/><circle cx="512" cy="194" r="3.5" fill="#fff" opacity="0.35"/><circle cx="349" cy="277" r="7.0" fill="#fff" opacity="0.35"/><circle cx="64" cy="536" r="8.0" fill="#fff" opacity="0.35"/><circle cx="413" cy="309" r="4.7" fill="#fff" opacity="0.35"/><circle cx="338" cy="469" r="6.2" fill="#fff" opacity="0.35"/><circle cx="1288" cy="619" r="4.9" fill="#fff" opacity="0.35"/><circle cx="297" cy="747" r="8.2" fill="#fff" opacity="0.35"/><circle cx="1304" cy="710" r="7.1" fill="#fff" opacity="0.35"/><circle cx="150" cy="507" r="8.4" fill="#fff" opacity="0.35"/><circle cx="1433" cy="857" r="6.4" fill="#fff" opacity="0.35"/><circle cx="855" cy="448" r="5.4" fill="#fff" opacity="0.35"/><circle cx="1026" cy="689" r="5.4" fill="#fff" opacity="0.35"/><circle cx="430" cy="108" r="8.9" fill="#fff" opacity="0.35"/><path d="M0 120 Q 800 260 1600 120" stroke="#2a1b3d" stroke-width="3" fill="none" opacity=".5"/><circle cx="60" cy="136" r="11" fill="#ffd166"/><circle cx="60" cy="136" r="26" fill="#ffd166" opacity=".25"/><circle cx="170" cy="166" r="11" fill="#ffd166"/><circle cx="170" cy="166" r="26" fill="#ffd166" opacity=".25"/><circle cx="280" cy="193" r="11" fill="#ffd166"/><circle cx="280" cy="193" r="26" fill="#ffd166" opacity=".25"/><circle cx="390" cy="217" r="11" fill="#ffd166"/><circle cx="390" cy="217" r="26" fill="#ffd166" opacity=".25"/><circle cx="500" cy="236" r="11" fill="#ffd166"/><circle cx="500" cy="236" r="26" fill="#ffd166" opacity=".25"/><circle cx="610" cy="250" r="11" fill="#ffd166"/><circle cx="610" cy="250" r="26" fill="#ffd166" opacity=".25"/><circle cx="720" cy="258" r="11" fill="#ffd166"/><circle cx="720" cy="258" r="26" fill="#ffd166" opacity=".25"/><circle cx="830" cy="260" r="11" fill="#ffd166"/><circle cx="830" cy="260" r="26" fill="#ffd166" opacity=".25"/><circle cx="940" cy="255" r="11" fill="#ffd166"/><circle cx="940" cy="255" r="26" fill="#ffd166" opacity=".25"/><circle cx="1050" cy="243" r="11" fill="#ffd166"/><circle cx="1050" cy="243" r="26" fill="#ffd166" opacity=".25"/><circle cx="1160" cy="226" r="11" fill="#ffd166"/><circle cx="1160" cy="226" r="26" fill="#ffd166" opacity=".25"/><circle cx="1270" cy="204" r="11" fill="#ffd166"/><circle cx="1270" cy="204" r="26" fill="#ffd166" opacity=".25"/><circle cx="1380" cy="179" r="11" fill="#ffd166"/><circle cx="1380" cy="179" r="26" fill="#ffd166" opacity=".25"/><circle cx="1490" cy="150" r="11" fill="#ffd166"/><circle cx="1490" cy="150" r="26" fill="#ffd166" opacity=".25"/><path d="M0 190 Q 800 330 1600 190" stroke="#2a1b3d" stroke-width="3" fill="none" opacity=".5"/><circle cx="60" cy="206" r="11" fill="#ffd166"/><circle cx="60" cy="206" r="26" fill="#ffd166" opacity=".25"/><circle cx="170" cy="236" r="11" fill="#ffd166"/><circle cx="170" cy="236" r="26" fill="#ffd166" opacity=".25"/><circle cx="280" cy="263" r="11" fill="#ffd166"/><circle cx="280" cy="263" r="26" fill="#ffd166" opacity=".25"/><circle cx="390" cy="287" r="11" fill="#ffd166"/><circle cx="390" cy="287" r="26" fill="#ffd166" opacity=".25"/><circle cx="500" cy="306" r="11" fill="#ffd166"/><circle cx="500" cy="306" r="26" fill="#ffd166" opacity=".25"/><circle cx="610" cy="320" r="11" fill="#ffd166"/><circle cx="610" cy="320" r="26" fill="#ffd166" opacity=".25"/><circle cx="720" cy="328" r="11" fill="#ffd166"/><circle cx="720" cy="328" r="26" fill="#ffd166" opacity=".25"/><circle cx="830" cy="330" r="11" fill="#ffd166"/><circle cx="830" cy="330" r="26" fill="#ffd166" opacity=".25"/><circle cx="940" cy="325" r="11" fill="#ffd166"/><circle cx="940" cy="325" r="26" fill="#ffd166" opacity=".25"/><circle cx="1050" cy="313" r="11" fill="#ffd166"/><circle cx="1050" cy="313" r="26" fill="#ffd166" opacity=".25"/><circle cx="1160" cy="296" r="11" fill="#ffd166"/><circle cx="1160" cy="296" r="26" fill="#ffd166" opacity=".25"/><circle cx="1270" cy="274" r="11" fill="#ffd166"/><circle cx="1270" cy="274" r="26" fill="#ffd166" opacity=".25"/><circle cx="1380" cy="249" r="11" fill="#ffd166"/><circle cx="1380" cy="249" r="26" fill="#ffd166" opacity=".25"/><circle cx="1490" cy="220" r="11" fill="#ffd166"/><circle cx="1490" cy="220" r="26" fill="#ffd166" opacity=".25"/><path d="M0 260 Q 800 400 1600 260" stroke="#2a1b3d" stroke-width="3" fill="none" opacity=".5"/><circle cx="60" cy="276" r="11" fill="#ffd166"/><circle cx="60" cy="276" r="26" fill="#ffd166" opacity=".25"/><circle cx="170" cy="306" r="11" fill="#ffd166"/><circle cx="170" cy="306" r="26" fill="#ffd166" opacity=".25"/><circle cx="280" cy="333" r="11" fill="#ffd166"/><circle cx="280" cy="333" r="26" fill="#ffd166" opacity=".25"/><circle cx="390" cy="357" r="11" fill="#ffd166"/><circle cx="390" cy="357" r="26" fill="#ffd166" opacity=".25"/><circle cx="500" cy="376" r="11" fill="#ffd166"/><circle cx="500" cy="376" r="26" fill="#ffd166" opacity=".25"/><circle cx="610" cy="390" r="11" fill="#ffd166"/><circle cx="610" cy="390" r="26" fill="#ffd166" opacity=".25"/><circle cx="720" cy="398" r="11" fill="#ffd166"/><circle cx="720" cy="398" r="26" fill="#ffd166" opacity=".25"/><circle cx="830" cy="400" r="11" fill="#ffd166"/><circle cx="830" cy="400" r="26" fill="#ffd166" opacity=".25"/><circle cx="940" cy="395" r="11" fill="#ffd166"/><circle cx="940" cy="395" r="26" fill="#ffd166" opacity=".25"/><circle cx="1050" cy="383" r="11" fill="#ffd166"/><circle cx="1050" cy="383" r="26" fill="#ffd166" opacity=".25"/><circle cx="1160" cy="366" r="11" fill="#ffd166"/><circle cx="1160" cy="366" r="26" fill="#ffd166" opacity=".25"/><circle cx="1270" cy="344" r="11" fill="#ffd166"/><circle cx="1270" cy="344" r="26" fill="#ffd166" opacity=".25"/><circle cx="1380" cy="319" r="11" fill="#ffd166"/><circle cx="1380" cy="319" r="26" fill="#ffd166" opacity=".25"/><circle cx="1490" cy="290" r="11" fill="#ffd166"/><circle cx="1490" cy="290" r="26" fill="#ffd166" opacity=".25"/><circle cx="80" cy="722" r="26" fill="#2a1b3d"/><rect x="47" y="748" width="66" height="452" rx="31" fill="#2a1b3d"/><circle cx="176" cy="742" r="26" fill="#3b2a57"/><rect x="143" y="768" width="66" height="432" rx="31" fill="#3b2a57"/><circle cx="272" cy="745" r="26" fill="#4a3470"/><rect x="239" y="771" width="66" height="429" rx="31" fill="#4a3470"/><circle cx="368" cy="730" r="26" fill="#1f1530"/><rect x="335" y="756" width="66" height="444" rx="31" fill="#1f1530"/><circle cx="464" cy="711" r="26" fill="#2a1b3d"/><rect x="431" y="737" width="66" height="463" rx="31" fill="#2a1b3d"/><circle cx="560" cy="750" r="26" fill="#3b2a57"/><rect x="527" y="776" width="66" height="424" rx="31" fill="#3b2a57"/><circle cx="656" cy="746" r="26" fill="#4a3470"/><rect x="623" y="772" width="66" height="428" rx="31" fill="#4a3470"/><circle cx="752" cy="753" r="26" fill="#1f1530"/><rect x="719" y="779" width="66" height="421" rx="31" fill="#1f1530"/><circle cx="848" cy="713" r="26" fill="#2a1b3d"/><rect x="815" y="739" width="66" height="461" rx="31" fill="#2a1b3d"/><circle cx="944" cy="743" r="26" fill="#3b2a57"/><rect x="911" y="769" width="66" height="431" rx="31" fill="#3b2a57"/><circle cx="1040" cy="716" r="26" fill="#4a3470"/><rect x="1007" y="742" width="66" height="458" rx="31" fill="#4a3470"/><circle cx="1136" cy="746" r="26" fill="#1f1530"/><rect x="1103" y="772" width="66" height="428" rx="31" fill="#1f1530"/><circle cx="1232" cy="687" r="26" fill="#2a1b3d"/><rect x="1199" y="713" width="66" height="487" rx="31" fill="#2a1b3d"/><circle cx="1328" cy="728" r="26" fill="#3b2a57"/><rect x="1295" y="754" width="66" height="446" rx="31" fill="#3b2a57"/><circle cx="1424" cy="710" r="26" fill="#4a3470"/><rect x="1391" y="736" width="66" height="464" rx="31" fill="#4a3470"/><circle cx="1520" cy="752" r="26" fill="#1f1530"/><rect x="1487" y="778" width="66" height="422" rx="31" fill="#1f1530"/>
++</svg>
+\ No newline at end of file
+diff --git a/public/images/eventease-music.svg b/public/images/eventease-music.svg
+new file mode 100644
+index 0000000..afdc418
+--- /dev/null
++++ b/public/images/eventease-music.svg
+@@ -0,0 +1,8 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="Stage lights and a sound wave at a live music event">
++<defs>
++<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff3d81"/><stop offset="1" stop-color="#3a1c71"/></linearGradient>
++<radialGradient id="glow" cx=".75" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
++</defs>
++<rect width="1600" height="1000" fill="url(#bg)"/><rect width="1600" height="1000" fill="url(#glow)"/>
++<polygon points="300,0 180,750 420,750" fill="#fff" opacity=".10"/><polygon points="800,0 680,750 920,750" fill="#fff" opacity=".10"/><polygon points="1300,0 1180,750 1420,750" fill="#fff" opacity=".10"/><rect x="150" y="520" width="18" height="80" rx="9" fill="#ffd166" opacity=".9"/><rect x="184" y="470" width="18" height="180" rx="9" fill="#ffd166" opacity=".9"/><rect x="218" y="410" width="18" height="300" rx="9" fill="#ffd166" opacity=".9"/><rect x="252" y="450" width="18" height="220" rx="9" fill="#ffd166" opacity=".9"/><rect x="286" y="360" width="18" height="400" rx="9" fill="#ffd166" opacity=".9"/><rect x="320" y="430" width="18" height="260" rx="9" fill="#ffd166" opacity=".9"/><rect x="354" y="480" width="18" height="160" rx="9" fill="#ffd166" opacity=".9"/><rect x="388" y="390" width="18" height="340" rx="9" fill="#ffd166" opacity=".9"/><rect x="422" y="330" width="18" height="460" rx="9" fill="#ffd166" opacity=".9"/><rect x="456" y="420" width="18" height="280" rx="9" fill="#ffd166" opacity=".9"/><rect x="490" y="470" width="18" height="180" rx="9" fill="#ffd166" opacity=".9"/><rect x="524" y="400" width="18" height="320" rx="9" fill="#ffd166" opacity=".9"/><rect x="558" y="350" width="18" height="420" rx="9" fill="#ffd166" opacity=".9"/><rect x="592" y="440" width="18" height="240" rx="9" fill="#ffd166" opacity=".9"/><rect x="626" y="490" width="18" height="140" rx="9" fill="#ffd166" opacity=".9"/><rect x="660" y="410" width="18" height="300" rx="9" fill="#ffd166" opacity=".9"/><rect x="694" y="370" width="18" height="380" rx="9" fill="#ffd166" opacity=".9"/><rect x="728" y="460" width="18" height="200" rx="9" fill="#ffd166" opacity=".9"/><rect x="762" y="500" width="18" height="120" rx="9" fill="#ffd166" opacity=".9"/><rect x="796" y="430" width="18" height="260" rx="9" fill="#ffd166" opacity=".9"/><rect x="830" y="380" width="18" height="360" rx="9" fill="#ffd166" opacity=".9"/><rect x="864" y="470" width="18" height="180" rx="9" fill="#ffd166" opacity=".9"/><rect x="898" y="510" width="18" height="100" rx="9" fill="#ffd166" opacity=".9"/><rect x="932" y="450" width="18" height="220" rx="9" fill="#ffd166" opacity=".9"/><rect x="966" y="410" width="18" height="300" rx="9" fill="#ffd166" opacity=".9"/><rect x="1000" y="480" width="18" height="160" rx="9" fill="#ffd166" opacity=".9"/><rect x="1034" y="520" width="18" height="80" rx="9" fill="#ffd166" opacity=".9"/><rect x="1068" y="490" width="18" height="140" rx="9" fill="#ffd166" opacity=".9"/><rect x="1102" y="460" width="18" height="200" rx="9" fill="#ffd166" opacity=".9"/><rect x="1136" y="500" width="18" height="120" rx="9" fill="#ffd166" opacity=".9"/><rect x="1170" y="530" width="18" height="60" rx="9" fill="#ffd166" opacity=".9"/><rect x="1204" y="510" width="18" height="100" rx="9" fill="#ffd166" opacity=".9"/><rect x="1238" y="480" width="18" height="160" rx="9" fill="#ffd166" opacity=".9"/><rect x="1272" y="520" width="18" height="80" rx="9" fill="#ffd166" opacity=".9"/><rect x="1306" y="540" width="18" height="40" rx="9" fill="#ffd166" opacity=".9"/><rect x="1340" y="520" width="18" height="80" rx="9" fill="#ffd166" opacity=".9"/><rect x="1374" y="500" width="18" height="120" rx="9" fill="#ffd166" opacity=".9"/><rect x="1408" y="530" width="18" height="60" rx="9" fill="#ffd166" opacity=".9"/><rect x="1442" y="540" width="18" height="40" rx="9" fill="#ffd166" opacity=".9"/><rect x="1476" y="530" width="18" height="60" rx="9" fill="#ffd166" opacity=".9"/><rect x="1510" y="520" width="18" height="80" rx="9" fill="#ffd166" opacity=".9"/><rect x="1544" y="540" width="18" height="40" rx="9" fill="#ffd166" opacity=".9"/><g fill="#fff" opacity=".9"><ellipse cx="1180" cy="300" rx="52" ry="38" transform="rotate(-20 1180 300)"/><rect x="1218" y="130" width="14" height="170"/><path d="M1232 130 q80 20 70 120 q-10 -70 -70 -70z"/></g><rect x="0" y="780" width="1600" height="220" fill="#1a0f2e" opacity=".85"/><circle cx="80" cy="834" r="22" fill="#0d0820"/><rect x="53" y="860" width="54" height="400" rx="25" fill="#0d0820"/><circle cx="165" cy="835" r="22" fill="#150d2b"/><rect x="138" y="861" width="54" height="399" rx="25" fill="#150d2b"/><circle cx="249" cy="789" r="22" fill="#0d0820"/><rect x="222" y="815" width="54" height="445" rx="25" fill="#0d0820"/><circle cx="334" cy="794" r="22" fill="#150d2b"/><rect x="307" y="820" width="54" height="440" rx="25" fill="#150d2b"/><circle cx="419" cy="798" r="22" fill="#0d0820"/><rect x="392" y="824" width="54" height="436" rx="25" fill="#0d0820"/><circle cx="504" cy="830" r="22" fill="#150d2b"/><rect x="477" y="856" width="54" height="404" rx="25" fill="#150d2b"/><circle cx="588" cy="805" r="22" fill="#0d0820"/><rect x="561" y="831" width="54" height="429" rx="25" fill="#0d0820"/><circle cx="673" cy="793" r="22" fill="#150d2b"/><rect x="646" y="819" width="54" height="441" rx="25" fill="#150d2b"/><circle cx="758" cy="782" r="22" fill="#0d0820"/><rect x="731" y="808" width="54" height="452" rx="25" fill="#0d0820"/><circle cx="842" cy="828" r="22" fill="#150d2b"/><rect x="815" y="854" width="54" height="406" rx="25" fill="#150d2b"/><circle cx="927" cy="811" r="22" fill="#0d0820"/><rect x="900" y="837" width="54" height="423" rx="25" fill="#0d0820"/><circle cx="1012" cy="786" r="22" fill="#150d2b"/><rect x="985" y="812" width="54" height="448" rx="25" fill="#150d2b"/><circle cx="1096" cy="824" r="22" fill="#0d0820"/><rect x="1069" y="850" width="54" height="410" rx="25" fill="#0d0820"/><circle cx="1181" cy="788" r="22" fill="#150d2b"/><rect x="1154" y="814" width="54" height="446" rx="25" fill="#150d2b"/><circle cx="1266" cy="786" r="22" fill="#0d0820"/><rect x="1239" y="812" width="54" height="448" rx="25" fill="#0d0820"/><circle cx="1351" cy="823" r="22" fill="#150d2b"/><rect x="1324" y="849" width="54" height="411" rx="25" fill="#150d2b"/><circle cx="1435" cy="834" r="22" fill="#0d0820"/><rect x="1408" y="860" width="54" height="400" rx="25" fill="#0d0820"/><circle cx="1520" cy="821" r="22" fill="#150d2b"/><rect x="1493" y="847" width="54" height="413" rx="25" fill="#150d2b"/><circle cx="475" cy="339" r="6.0" fill="#fff" opacity="0.4"/><circle cx="1241" cy="373" r="4.6" fill="#fff" opacity="0.4"/><circle cx="898" cy="894" r="3.8" fill="#fff" opacity="0.4"/><circle cx="1555" cy="402" r="8.4" fill="#fff" opacity="0.4"/><circle cx="1396" cy="637" r="7.9" fill="#fff" opacity="0.4"/><circle cx="1098" cy="470" r="8.0" fill="#fff" opacity="0.4"/><circle cx="1067" cy="173" r="6.2" fill="#fff" opacity="0.4"/><circle cx="1112" cy="562" r="3.1" fill="#fff" opacity="0.4"/><circle cx="941" cy="835" r="4.1" fill="#fff" opacity="0.4"/><circle cx="48" cy="834" r="7.8" fill="#fff" opacity="0.4"/><circle cx="392" cy="184" r="5.8" fill="#fff" opacity="0.4"/><circle cx="1525" cy="163" r="6.3" fill="#fff" opacity="0.4"/><circle cx="707" cy="738" r="6.1" fill="#fff" opacity="0.4"/><circle cx="1177" cy="534" r="7.7" fill="#fff" opacity="0.4"/><circle cx="257" cy="944" r="6.4" fill="#fff" opacity="0.4"/><circle cx="548" cy="235" r="4.7" fill="#fff" opacity="0.4"/><circle cx="240" cy="559" r="5.7" fill="#fff" opacity="0.4"/><circle cx="97" cy="818" r="8.4" fill="#fff" opacity="0.4"/><circle cx="169" cy="493" r="5.0" fill="#fff" opacity="0.4"/><circle cx="1075" cy="660" r="6.1" fill="#fff" opacity="0.4"/><circle cx="1458" cy="323" r="5.7" fill="#fff" opacity="0.4"/><circle cx="1132" cy="866" r="5.9" fill="#fff" opacity="0.4"/><circle cx="547" cy="755" r="6.1" fill="#fff" opacity="0.4"/><circle cx="571" cy="612" r="8.4" fill="#fff" opacity="0.4"/><circle cx="454" cy="900" r="5.7" fill="#fff" opacity="0.4"/><circle cx="893" cy="164" r="5.4" fill="#fff" opacity="0.4"/><circle cx="687" cy="114" r="7.0" fill="#fff" opacity="0.4"/><circle cx="917" cy="114" r="4.3" fill="#fff" opacity="0.4"/><circle cx="660" cy="842" r="3.7" fill="#fff" opacity="0.4"/><circle cx="356" cy="773" r="6.9" fill="#fff" opacity="0.4"/><circle cx="789" cy="186" r="4.5" fill="#fff" opacity="0.4"/><circle cx="321" cy="518" r="4.3" fill="#fff" opacity="0.4"/><circle cx="232" cy="447" r="8.3" fill="#fff" opacity="0.4"/><circle cx="373" cy="723" r="8.0" fill="#fff" opacity="0.4"/><circle cx="370" cy="763" r="5.6" fill="#fff" opacity="0.4"/><circle cx="1095" cy="453" r="5.0" fill="#fff" opacity="0.4"/><circle cx="440" cy="405" r="4.9" fill="#fff" opacity="0.4"/><circle cx="1518" cy="414" r="3.1" fill="#fff" opacity="0.4"/><circle cx="1174" cy="509" r="5.6" fill="#fff" opacity="0.4"/><circle cx="77" cy="433" r="5.0" fill="#fff" opacity="0.4"/><circle cx="1317" cy="342" r="6.1" fill="#fff" opacity="0.4"/><circle cx="171" cy="155" r="8.9" fill="#fff" opacity="0.4"/><circle cx="508" cy="937" r="3.6" fill="#fff" opacity="0.4"/><circle cx="583" cy="318" r="3.2" fill="#fff" opacity="0.4"/><circle cx="411" cy="316" r="7.5" fill="#fff" opacity="0.4"/><circle cx="904" cy="909" r="8.5" fill="#fff" opacity="0.4"/><circle cx="569" cy="455" r="3.9" fill="#fff" opacity="0.4"/><circle cx="1094" cy="624" r="6.0" fill="#fff" opacity="0.4"/><circle cx="709" cy="131" r="4.7" fill="#fff" opacity="0.4"/><circle cx="1449" cy="227" r="5.6" fill="#fff" opacity="0.4"/>
++</svg>
+\ No newline at end of file
+diff --git a/public/images/eventease-sports.svg b/public/images/eventease-sports.svg
+new file mode 100644
+index 0000000..dddb91e
+--- /dev/null
++++ b/public/images/eventease-sports.svg
+@@ -0,0 +1,8 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="A runner on a track at a sports event">
++<defs>
++<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2dd4a3"/><stop offset="1" stop-color="#0b5d4a"/></linearGradient>
++<radialGradient id="glow" cx=".75" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
++</defs>
++<rect width="1600" height="1000" fill="url(#bg)"/><rect width="1600" height="1000" fill="url(#glow)"/>
++<path d="M-100 640 Q 800 440 1700 640" stroke="#fff" stroke-opacity=".55" stroke-width="8" fill="none"/><path d="M-100 710 Q 800 510 1700 710" stroke="#fff" stroke-opacity=".55" stroke-width="8" fill="none"/><path d="M-100 780 Q 800 580 1700 780" stroke="#fff" stroke-opacity=".55" stroke-width="8" fill="none"/><path d="M-100 850 Q 800 650 1700 850" stroke="#fff" stroke-opacity=".55" stroke-width="8" fill="none"/><path d="M-100 920 Q 800 720 1700 920" stroke="#fff" stroke-opacity=".55" stroke-width="8" fill="none"/><circle cx="1230" cy="230" r="90" fill="#ffe29a" opacity=".9"/><g fill="#0b3d2e"><circle cx="760" cy="340" r="36"/><path d="M730 390 L800 380 L850 470 L800 560 L740 700 L700 690 L740 540 L690 470 Z"/><path d="M800 560 L900 650 L880 690 L780 620Z"/><path d="M820 410 L930 380 L940 410 L840 450Z"/></g><circle cx="1239" cy="581" r="8.1" fill="#fff" opacity="0.35"/><circle cx="357" cy="713" r="8.4" fill="#fff" opacity="0.35"/><circle cx="1261" cy="438" r="7.6" fill="#fff" opacity="0.35"/><circle cx="1515" cy="546" r="3.9" fill="#fff" opacity="0.35"/><circle cx="1523" cy="673" r="6.9" fill="#fff" opacity="0.35"/><circle cx="129" cy="884" r="8.0" fill="#fff" opacity="0.35"/><circle cx="1090" cy="682" r="5.6" fill="#fff" opacity="0.35"/><circle cx="1475" cy="871" r="6.0" fill="#fff" opacity="0.35"/><circle cx="1112" cy="810" r="6.0" fill="#fff" opacity="0.35"/><circle cx="72" cy="886" r="7.1" fill="#fff" opacity="0.35"/><circle cx="1496" cy="739" r="8.7" fill="#fff" opacity="0.35"/><circle cx="1356" cy="275" r="3.5" fill="#fff" opacity="0.35"/><circle cx="125" cy="176" r="6.8" fill="#fff" opacity="0.35"/><circle cx="254" cy="425" r="8.0" fill="#fff" opacity="0.35"/><circle cx="1183" cy="91" r="6.8" fill="#fff" opacity="0.35"/><circle cx="1322" cy="584" r="7.1" fill="#fff" opacity="0.35"/><circle cx="1042" cy="310" r="3.0" fill="#fff" opacity="0.35"/><circle cx="183" cy="806" r="8.6" fill="#fff" opacity="0.35"/><circle cx="1136" cy="134" r="7.0" fill="#fff" opacity="0.35"/><circle cx="175" cy="803" r="7.4" fill="#fff" opacity="0.35"/><circle cx="556" cy="868" r="3.4" fill="#fff" opacity="0.35"/><circle cx="583" cy="280" r="7.4" fill="#fff" opacity="0.35"/><circle cx="460" cy="276" r="7.4" fill="#fff" opacity="0.35"/><circle cx="982" cy="545" r="8.1" fill="#fff" opacity="0.35"/><circle cx="197" cy="530" r="8.5" fill="#fff" opacity="0.35"/><circle cx="628" cy="825" r="3.3" fill="#fff" opacity="0.35"/><circle cx="1335" cy="698" r="4.2" fill="#fff" opacity="0.35"/><circle cx="1268" cy="190" r="5.0" fill="#fff" opacity="0.35"/><circle cx="1374" cy="801" r="7.2" fill="#fff" opacity="0.35"/><circle cx="1312" cy="621" r="3.8" fill="#fff" opacity="0.35"/>
++</svg>
+\ No newline at end of file
+diff --git a/public/images/eventease-tech.svg b/public/images/eventease-tech.svg
+new file mode 100644
+index 0000000..8c14abe
+--- /dev/null
++++ b/public/images/eventease-tech.svg
+@@ -0,0 +1,8 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="Illustration of a laptop with a rising chart at a tech event">
++<defs>
++<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0a2a66"/><stop offset="1" stop-color="#00b3c6"/></linearGradient>
++<radialGradient id="glow" cx=".75" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
++</defs>
++<rect width="1600" height="1000" fill="url(#bg)"/><rect width="1600" height="1000" fill="url(#glow)"/>
++<path d="M0 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M80 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M160 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M240 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M320 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M400 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M480 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M560 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M640 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M720 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M800 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M880 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M960 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M1040 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M1120 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M1200 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M1280 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M1360 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M1440 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M1520 0 V1000" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 0 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 80 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 160 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 240 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 320 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 400 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 480 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 560 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 640 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 720 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 800 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 880 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><path d="M0 960 H1600" stroke="#7df9ff" stroke-opacity=".12" stroke-width="2"/><rect x="380" y="220" width="840" height="520" rx="28" fill="#0b1b3a" stroke="#7df9ff" stroke-width="6"/><rect x="420" y="260" width="760" height="440" rx="12" fill="#0f2d5e"/><polyline points="450,620 600,520 720,570 860,420 1000,470 1140,320" fill="none" stroke="#7df9ff" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/><circle cx="600" cy="520" r="13" fill="#ffd166"/><circle cx="860" cy="420" r="13" fill="#ffd166"/><circle cx="1140" cy="320" r="13" fill="#ffd166"/><rect x="700" y="740" width="200" height="40" fill="#0b1b3a"/><rect x="600" y="780" width="400" height="22" rx="11" fill="#0b1b3a"/><circle cx="184" cy="935" r="4.2" fill="#7df9ff" opacity="0.5"/><circle cx="810" cy="192" r="6.8" fill="#7df9ff" opacity="0.5"/><circle cx="751" cy="656" r="5.2" fill="#7df9ff" opacity="0.5"/><circle cx="291" cy="158" r="8.1" fill="#7df9ff" opacity="0.5"/><circle cx="994" cy="531" r="5.9" fill="#7df9ff" opacity="0.5"/><circle cx="215" cy="187" r="3.6" fill="#7df9ff" opacity="0.5"/><circle cx="741" cy="798" r="4.6" fill="#7df9ff" opacity="0.5"/><circle cx="1457" cy="205" r="6.1" fill="#7df9ff" opacity="0.5"/><circle cx="460" cy="580" r="5.2" fill="#7df9ff" opacity="0.5"/><circle cx="1453" cy="596" r="8.5" fill="#7df9ff" opacity="0.5"/><circle cx="1121" cy="345" r="8.9" fill="#7df9ff" opacity="0.5"/><circle cx="226" cy="752" r="8.1" fill="#7df9ff" opacity="0.5"/><circle cx="1101" cy="415" r="8.4" fill="#7df9ff" opacity="0.5"/><circle cx="768" cy="830" r="4.3" fill="#7df9ff" opacity="0.5"/><circle cx="1149" cy="837" r="6.0" fill="#7df9ff" opacity="0.5"/><circle cx="1343" cy="268" r="6.7" fill="#7df9ff" opacity="0.5"/><circle cx="439" cy="865" r="4.4" fill="#7df9ff" opacity="0.5"/><circle cx="860" cy="797" r="7.8" fill="#7df9ff" opacity="0.5"/><circle cx="449" cy="570" r="6.0" fill="#7df9ff" opacity="0.5"/><circle cx="1537" cy="69" r="8.9" fill="#7df9ff" opacity="0.5"/><circle cx="612" cy="523" r="4.6" fill="#7df9ff" opacity="0.5"/><circle cx="1458" cy="659" r="8.7" fill="#7df9ff" opacity="0.5"/><circle cx="955" cy="867" r="8.6" fill="#7df9ff" opacity="0.5"/><circle cx="755" cy="413" r="3.5" fill="#7df9ff" opacity="0.5"/><circle cx="249" cy="272" r="5.8" fill="#7df9ff" opacity="0.5"/><circle cx="731" cy="249" r="5.9" fill="#7df9ff" opacity="0.5"/><circle cx="1289" cy="900" r="3.0" fill="#7df9ff" opacity="0.5"/><circle cx="1377" cy="392" r="7.8" fill="#7df9ff" opacity="0.5"/><circle cx="213" cy="894" r="7.0" fill="#7df9ff" opacity="0.5"/><circle cx="835" cy="841" r="7.3" fill="#7df9ff" opacity="0.5"/><circle cx="448" cy="529" r="8.3" fill="#7df9ff" opacity="0.5"/><circle cx="928" cy="848" r="6.8" fill="#7df9ff" opacity="0.5"/><circle cx="217" cy="860" r="8.7" fill="#7df9ff" opacity="0.5"/><circle cx="1518" cy="445" r="5.8" fill="#7df9ff" opacity="0.5"/><circle cx="213" cy="782" r="4.0" fill="#7df9ff" opacity="0.5"/><circle cx="300" cy="68" r="3.9" fill="#7df9ff" opacity="0.5"/><circle cx="993" cy="865" r="6.9" fill="#7df9ff" opacity="0.5"/><circle cx="1292" cy="886" r="6.6" fill="#7df9ff" opacity="0.5"/><circle cx="1011" cy="713" r="8.6" fill="#7df9ff" opacity="0.5"/><circle cx="359" cy="601" r="6.3" fill="#7df9ff" opacity="0.5"/>
++</svg>
+\ No newline at end of file
+diff --git a/public/images/eventease-workshop.svg b/public/images/eventease-workshop.svg
+new file mode 100644
+index 0000000..f35316d
+--- /dev/null
++++ b/public/images/eventease-workshop.svg
+@@ -0,0 +1,8 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="A workshop table with sticky notes and sketches">
++<defs>
++<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#e0a458"/></linearGradient>
++<radialGradient id="glow" cx=".75" cy=".2" r=".7"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
++</defs>
++<rect width="1600" height="1000" fill="url(#bg)"/><rect width="1600" height="1000" fill="url(#glow)"/>
++<rect x="0" y="720" width="1600" height="280" fill="#6b3f1d" opacity=".8"/><rect x="200" y="240" width="220" height="220" rx="8" fill="#ffd166" transform="rotate(-6 310 350)"/><rect x="230" y="290" width="140" height="12" rx="6" fill="#00000033"/><rect x="230" y="325" width="100" height="12" rx="6" fill="#00000033"/><rect x="500" y="330" width="220" height="220" rx="8" fill="#7df9ff" transform="rotate(5 610 440)"/><rect x="530" y="380" width="140" height="12" rx="6" fill="#00000033"/><rect x="530" y="415" width="100" height="12" rx="6" fill="#00000033"/><rect x="800" y="240" width="220" height="220" rx="8" fill="#ff8fab" transform="rotate(-3 910 350)"/><rect x="830" y="290" width="140" height="12" rx="6" fill="#00000033"/><rect x="830" y="325" width="100" height="12" rx="6" fill="#00000033"/><rect x="1100" y="330" width="220" height="220" rx="8" fill="#b8f2a7" transform="rotate(7 1210 440)"/><rect x="1130" y="380" width="140" height="12" rx="6" fill="#00000033"/><rect x="1130" y="415" width="100" height="12" rx="6" fill="#00000033"/><rect x="1400" y="240" width="220" height="220" rx="8" fill="#ffd166" transform="rotate(-4 1510 350)"/><rect x="1430" y="290" width="140" height="12" rx="6" fill="#00000033"/><rect x="1430" y="325" width="100" height="12" rx="6" fill="#00000033"/><rect x="620" y="640" width="360" height="100" rx="14" fill="#fff" opacity=".9"/><rect x="650" y="668" width="200" height="14" rx="7" fill="#c4b5fd"/><rect x="650" y="696" width="140" height="14" rx="7" fill="#c4b5fd"/><circle cx="1027" cy="102" r="5.9" fill="#fff" opacity="0.3"/><circle cx="1416" cy="141" r="7.2" fill="#fff" opacity="0.3"/><circle cx="1423" cy="541" r="4.7" fill="#fff" opacity="0.3"/><circle cx="1097" cy="332" r="5.8" fill="#fff" opacity="0.3"/><circle cx="995" cy="825" r="3.7" fill="#fff" opacity="0.3"/><circle cx="1164" cy="244" r="4.9" fill="#fff" opacity="0.3"/><circle cx="215" cy="524" r="3.1" fill="#fff" opacity="0.3"/><circle cx="979" cy="118" r="7.9" fill="#fff" opacity="0.3"/><circle cx="960" cy="315" r="5.3" fill="#fff" opacity="0.3"/><circle cx="471" cy="116" r="6.5" fill="#fff" opacity="0.3"/><circle cx="330" cy="805" r="6.1" fill="#fff" opacity="0.3"/><circle cx="776" cy="175" r="6.6" fill="#fff" opacity="0.3"/><circle cx="1333" cy="560" r="4.7" fill="#fff" opacity="0.3"/><circle cx="270" cy="760" r="5.2" fill="#fff" opacity="0.3"/><circle cx="1059" cy="959" r="8.3" fill="#fff" opacity="0.3"/><circle cx="847" cy="65" r="4.0" fill="#fff" opacity="0.3"/><circle cx="1046" cy="737" r="5.7" fill="#fff" opacity="0.3"/><circle cx="658" cy="784" r="3.8" fill="#fff" opacity="0.3"/><circle cx="744" cy="425" r="4.9" fill="#fff" opacity="0.3"/><circle cx="718" cy="41" r="4.9" fill="#fff" opacity="0.3"/><circle cx="732" cy="899" r="5.4" fill="#fff" opacity="0.3"/><circle cx="440" cy="770" r="3.1" fill="#fff" opacity="0.3"/><circle cx="1555" cy="336" r="4.5" fill="#fff" opacity="0.3"/><circle cx="173" cy="442" r="5.3" fill="#fff" opacity="0.3"/><circle cx="1246" cy="118" r="5.2" fill="#fff" opacity="0.3"/><circle cx="916" cy="813" r="4.7" fill="#fff" opacity="0.3"/><circle cx="138" cy="327" r="3.6" fill="#fff" opacity="0.3"/><circle cx="1395" cy="332" r="6.8" fill="#fff" opacity="0.3"/><circle cx="344" cy="295" r="8.8" fill="#fff" opacity="0.3"/><circle cx="933" cy="563" r="4.9" fill="#fff" opacity="0.3"/>
++</svg>
+\ No newline at end of file
+diff --git a/src/components/eventease/app-shell.tsx b/src/components/eventease/app-shell.tsx
+index 72acba3..3d716b4 100644
+--- a/src/components/eventease/app-shell.tsx
++++ b/src/components/eventease/app-shell.tsx
+@@ -1,4 +1,4 @@
+-import { useState, type ReactNode } from "react";
++import { useEffect, useState, type ReactNode } from "react";
+ import { CalendarDays, ChevronDown, Compass, LogOut, Menu, UserRound, X } from "lucide-react";
+ import { Link, useRouterState } from "@tanstack/react-router";
+ import { toast } from "sonner";
+@@ -6,6 +6,7 @@ import { toast } from "sonner";
+ import { Button } from "@/components/ui/button";
+ import { supabase } from "@/integrations/supabase/client";
+ import { useEventStore } from "@/lib/event-store";
++import { isSupabaseConfigured, SUPABASE_NOT_CONFIGURED_MESSAGE } from "@/lib/supabase-config";
+ 
+ const primaryLinks = [
+   { to: "/", label: "Home" },
+@@ -35,10 +36,14 @@ function SiteHeader() {
+   const { currentUser, authLoading } = useEventStore();
+ 
+   async function handleSignOut() {
+-    const { error } = await supabase.auth.signOut();
+     setMenuOpen(false);
+-    if (error) toast.error(error.message);
+-    else toast.success("You are signed out.");
++    try {
++      const { error } = await supabase.auth.signOut();
++      if (error) toast.error(error.message);
++      else toast.success("You are signed out.");
++    } catch (reason) {
++      toast.error(reason instanceof Error ? reason.message : "Sign-out could not be completed.");
++    }
+   }
+ 
+   return (
+@@ -186,8 +191,18 @@ function SiteFooter() {
+ }
+ 
+ export function SiteShell({ children }: { children: ReactNode }) {
++  // Evaluated after mount so server and client render the same markup (no hydration mismatch).
++  const [configMissing, setConfigMissing] = useState(false);
++  useEffect(() => {
++    setConfigMissing(!isSupabaseConfigured());
++  }, []);
+   return (
+     <div className="min-h-screen bg-background">
++      {configMissing && (
++        <div role="alert" className="bg-destructive px-4 py-2 text-center text-sm font-medium text-destructive-foreground">
++          {SUPABASE_NOT_CONFIGURED_MESSAGE}
++        </div>
++      )}
+       <SiteHeader />
+       <main>{children}</main>
+       <SiteFooter />
+diff --git a/src/components/eventease/event-card.tsx b/src/components/eventease/event-card.tsx
+index fde64a2..c7a93a6 100644
+--- a/src/components/eventease/event-card.tsx
++++ b/src/components/eventease/event-card.tsx
+@@ -4,12 +4,13 @@ import { Link } from "@tanstack/react-router";
+ import { Button } from "@/components/ui/button";
+ import { Badge } from "@/components/ui/badge";
+ import { formatEventDate, formatPrice, type EventItem } from "@/lib/event-data";
++import { EventImage } from "@/components/eventease/event-image";
+ 
+ export function EventCard({ event, featured = false }: { event: EventItem; featured?: boolean }) {
+   return (
+     <article className="group overflow-hidden rounded-lg border bg-card transition duration-300 hover:-translate-y-1 hover:shadow-xl">
+       <Link to="/events/$eventId" params={{ eventId: event.id }} className="relative block overflow-hidden" aria-label={`View ${event.title}`}>
+-        <img
++        <EventImage
+           src={event.image}
+           alt=""
+           loading={featured ? "eager" : "lazy"}
+diff --git a/src/components/eventease/event-form.tsx b/src/components/eventease/event-form.tsx
+index 5a664d3..ac43997 100644
+--- a/src/components/eventease/event-form.tsx
++++ b/src/components/eventease/event-form.tsx
+@@ -5,7 +5,10 @@ import { Button } from "@/components/ui/button";
+ import { Input } from "@/components/ui/input";
+ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+ import { Textarea } from "@/components/ui/textarea";
+-import { DEFAULT_EVENT_IMAGE, EVENT_CATEGORIES, type EventDraft, type EventItem } from "@/lib/event-data";
++import { EventImage } from "@/components/eventease/event-image";
++import { BUNDLED_IMAGE_OPTIONS, DEFAULT_EVENT_IMAGE, EVENT_CATEGORIES, type EventDraft, type EventItem } from "@/lib/event-data";
++import { uploadEventImage } from "@/lib/event-images";
++import { useEventStore } from "@/lib/event-store";
+ 
+ type EventFormProps = {
+   initialEvent?: EventItem;
+@@ -33,6 +36,23 @@ export function EventForm({ initialEvent, onSave, saveLabel }: EventFormProps) {
+   const [draft, setDraft] = useState<EventDraft>(() => makeDraft(initialEvent));
+   const [saving, setSaving] = useState(false);
+   const [error, setError] = useState<string | null>(null);
++  const [uploading, setUploading] = useState(false);
++  const [imageError, setImageError] = useState<string | null>(null);
++  const { currentUser } = useEventStore();
++
++  async function handleFile(file: File | undefined) {
++    if (!file || !currentUser) return;
++    setImageError(null);
++    setUploading(true);
++    try {
++      const url = await uploadEventImage(file, currentUser.id);
++      update("image", url);
++    } catch (reason) {
++      setImageError(reason instanceof Error ? reason.message : "The image could not be uploaded.");
++    } finally {
++      setUploading(false);
++    }
++  }
+ 
+   function update<K extends keyof EventDraft>(key: K, value: EventDraft[K]) {
+     setDraft((current) => ({ ...current, [key]: value }));
+@@ -97,10 +117,27 @@ export function EventForm({ initialEvent, onSave, saveLabel }: EventFormProps) {
+           Ticket capacity
+           <Input id="event-capacity" type="number" min="1" step="1" value={draft.capacity} onChange={(event) => update("capacity", Number(event.target.value))} required />
+         </label>
+-        <label className="grid gap-2 text-sm font-semibold text-foreground md:col-span-2" htmlFor="event-image">
+-          Event image URL
+-          <Input id="event-image" type="url" value={draft.image} onChange={(event) => update("image", event.target.value)} required />
+-        </label>
++        <fieldset className="grid gap-3 md:col-span-2">
++          <legend className="text-sm font-semibold text-foreground">Event image</legend>
++          <div className="grid gap-4 sm:grid-cols-[220px_1fr]">
++            <EventImage src={draft.image} alt="Selected event image preview" className="aspect-[1.6/1] w-full rounded-md border object-cover" />
++            <div className="grid content-start gap-3">
++              <div className="flex flex-wrap gap-2" role="group" aria-label="Choose a bundled image">
++                {BUNDLED_IMAGE_OPTIONS.map((option) => (
++                  <Button key={option.value} type="button" size="sm" variant={draft.image === option.value ? "default" : "outline"} aria-pressed={draft.image === option.value} onClick={() => update("image", option.value)}>
++                    {option.label}
++                  </Button>
++                ))}
++              </div>
++              <label className="grid gap-2 text-sm font-semibold text-foreground" htmlFor="event-image-upload">
++                Or upload your own (JPG, PNG or WebP, up to 5 MB)
++                <Input id="event-image-upload" type="file" accept="image/jpeg,image/png,image/webp" disabled={uploading} onChange={(event) => { void handleFile(event.target.files?.[0]); event.target.value = ""; }} />
++              </label>
++              {uploading && <p className="text-sm text-muted-foreground" role="status">Uploading image…</p>}
++              {imageError && <p role="alert" className="text-sm font-medium text-destructive">{imageError}</p>}
++            </div>
++          </div>
++        </fieldset>
+         <label className="grid gap-2 text-sm font-semibold text-foreground md:col-span-2" htmlFor="event-description">
+           About this event
+           <Textarea id="event-description" value={draft.description} onChange={(event) => update("description", event.target.value)} required maxLength={3000} rows={5} />
+@@ -108,7 +145,7 @@ export function EventForm({ initialEvent, onSave, saveLabel }: EventFormProps) {
+       </div>
+       {error && <p role="alert" className="text-sm font-medium text-destructive">{error}</p>}
+       <div className="flex flex-wrap gap-3">
+-        <Button type="submit" disabled={saving}>{saving ? "Saving…" : saveLabel}</Button>
++        <Button type="submit" disabled={saving || uploading}>{saving ? "Saving…" : saveLabel}</Button>
+         <Button asChild type="button" variant="outline"><Link to="/admin">Cancel</Link></Button>
+       </div>
+     </form>
+diff --git a/src/components/eventease/event-image.tsx b/src/components/eventease/event-image.tsx
+new file mode 100644
+index 0000000..e2f7419
+--- /dev/null
++++ b/src/components/eventease/event-image.tsx
+@@ -0,0 +1,27 @@
++import { useEffect, useState, type ImgHTMLAttributes } from "react";
++
++import { FALLBACK_EVENT_IMAGE, resolveEventImage } from "@/lib/event-data";
++
++type EventImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> & { src: string | null | undefined };
++
++/** Event/hero image that resolves legacy paths and swaps in a bundled fallback if the file fails to load. */
++export function EventImage({ src, alt = "", onError, ...rest }: EventImageProps) {
++  const resolved = resolveEventImage(src);
++  const [current, setCurrent] = useState(resolved);
++
++  useEffect(() => {
++    setCurrent(resolved);
++  }, [resolved]);
++
++  return (
++    <img
++      {...rest}
++      src={current}
++      alt={alt}
++      onError={(event) => {
++        if (current !== FALLBACK_EVENT_IMAGE) setCurrent(FALLBACK_EVENT_IMAGE);
++        onError?.(event);
++      }}
++    />
++  );
++}
+diff --git a/src/integrations/supabase/types.ts b/src/integrations/supabase/types.ts
+index 5460d78..a9de08e 100644
+--- a/src/integrations/supabase/types.ts
++++ b/src/integrations/supabase/types.ts
+@@ -171,6 +171,18 @@ export type Database = {
+       [_ in never]: never
+     }
+     Functions: {
++      admin_set_role: {
++        Args: {
++          make_member: boolean
++          target_email: string
++          target_role: Database["public"]["Enums"]["app_role"]
++        }
++        Returns: undefined
++      }
++      become_organizer: {
++        Args: Record<PropertyKey, never>
++        Returns: undefined
++      }
+       has_role: {
+         Args: {
+           _role: Database["public"]["Enums"]["app_role"]
+diff --git a/src/lib/event-data.ts b/src/lib/event-data.ts
+index 1e1cc09..93b934b 100644
+--- a/src/lib/event-data.ts
++++ b/src/lib/event-data.ts
+@@ -1,9 +1,3 @@
+-import culturePhoto from "@/assets/eventease-culture.png.asset.json";
+-import heroPhoto from "@/assets/eventease-hero.png.asset.json";
+-import musicPhoto from "@/assets/eventease-music.png.asset.json";
+-import sportsPhoto from "@/assets/eventease-sports.png.asset.json";
+-import techPhoto from "@/assets/eventease-tech.png.asset.json";
+-import workshopPhoto from "@/assets/eventease-workshop.png.asset.json";
+ 
+ export const EVENT_CATEGORIES = [
+   "Technology",
+@@ -48,15 +42,47 @@ export type EventFilters = {
+   sort?: "soonest" | "latest";
+ };
+ 
+-const photos = {
+-  hero: heroPhoto.url,
+-  tech: techPhoto.url,
+-  music: musicPhoto.url,
+-  culture: culturePhoto.url,
+-  sports: sportsPhoto.url,
+-  workshop: workshopPhoto.url,
+-};
++/** Bundled, self-hosted images (served from /public/images on localhost and Vercel). */
++export const BUNDLED_IMAGES = {
++  hero: "/images/eventease-hero.svg",
++  tech: "/images/eventease-tech.svg",
++  music: "/images/eventease-music.svg",
++  culture: "/images/eventease-culture.svg",
++  sports: "/images/eventease-sports.svg",
++  workshop: "/images/eventease-workshop.svg",
++} as const;
++
++export const FALLBACK_EVENT_IMAGE = "/images/eventease-fallback.svg";
++
++const photos = BUNDLED_IMAGES;
++
++/** Choices offered in the organizer form (label, stored value). */
++export const BUNDLED_IMAGE_OPTIONS: { label: string; value: string }[] = [
++  { label: "Gathering", value: BUNDLED_IMAGES.hero },
++  { label: "Technology", value: BUNDLED_IMAGES.tech },
++  { label: "Music", value: BUNDLED_IMAGES.music },
++  { label: "Cultural", value: BUNDLED_IMAGES.culture },
++  { label: "Sports", value: BUNDLED_IMAGES.sports },
++  { label: "Workshop", value: BUNDLED_IMAGES.workshop },
++];
++
++const LEGACY_IMAGE_NAMES = ["hero", "tech", "music", "culture", "sports", "workshop"] as const;
+ 
++/**
++ * Turns whatever is stored in events.image_url into a URL that loads everywhere.
++ * Old rows hold Lovable-hosted paths (/__l5e/assets-v1/<id>/eventease-<name>.png) which do not exist on
++ * Vercel, so they are mapped to the bundled copy. Storage URLs and /images/ paths pass through.
++ */
++export function resolveEventImage(value: string | null | undefined): string {
++  const raw = (value ?? "").trim();
++  if (!raw) return FALLBACK_EVENT_IMAGE;
++  if (raw.startsWith("/__l5e/")) {
++    const match = LEGACY_IMAGE_NAMES.find((name) => raw.includes(`eventease-${name}.`));
++    return match ? BUNDLED_IMAGES[match] : FALLBACK_EVENT_IMAGE;
++  }
++  if (raw.startsWith("/images/") || /^https:\/\//i.test(raw)) return raw;
++  return FALLBACK_EVENT_IMAGE;
++}
+ export const DEFAULT_EVENT_IMAGE = photos.hero;
+ export const EVENT_HERO_IMAGE = photos.hero;
+ 
+diff --git a/src/lib/event-images.ts b/src/lib/event-images.ts
+new file mode 100644
+index 0000000..ae53894
+--- /dev/null
++++ b/src/lib/event-images.ts
+@@ -0,0 +1,29 @@
++import { supabase } from "@/integrations/supabase/client";
++
++export const EVENT_IMAGE_BUCKET = "event-images";
++export const MAX_EVENT_IMAGE_BYTES = 5 * 1024 * 1024;
++const ALLOWED_TYPES: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
++
++export function validateEventImageFile(file: File): string | null {
++  if (!(file.type in ALLOWED_TYPES)) return "Choose a JPG, PNG or WebP image.";
++  if (file.size > MAX_EVENT_IMAGE_BYTES) return "The image must be 5 MB or smaller.";
++  return null;
++}
++
++/**
++ * Uploads to the public `event-images` bucket under the user's own folder (enforced by Storage RLS)
++ * and returns the public URL to store in events.image_url.
++ */
++export async function uploadEventImage(file: File, userId: string): Promise<string> {
++  const problem = validateEventImageFile(file);
++  if (problem) throw new Error(problem);
++  const extension = ALLOWED_TYPES[file.type];
++  const path = `${userId}/${crypto.randomUUID()}.${extension}`;
++  const { error } = await supabase.storage.from(EVENT_IMAGE_BUCKET).upload(path, file, {
++    contentType: file.type,
++    cacheControl: "31536000",
++    upsert: false,
++  });
++  if (error) throw new Error(error.message);
++  return supabase.storage.from(EVENT_IMAGE_BUCKET).getPublicUrl(path).data.publicUrl;
++}
+diff --git a/src/lib/event-store.tsx b/src/lib/event-store.tsx
+index eb4a011..30979bc 100644
+--- a/src/lib/event-store.tsx
++++ b/src/lib/event-store.tsx
+@@ -2,8 +2,9 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
+ import type { User } from "@supabase/supabase-js";
+ 
+ import { supabase } from "@/integrations/supabase/client";
++import { isSupabaseConfigured, SUPABASE_NOT_CONFIGURED_MESSAGE } from "@/lib/supabase-config";
+ import type { Tables } from "@/integrations/supabase/types";
+-import { EVENT_CATEGORIES, type EventDraft, type EventItem } from "@/lib/event-data";
++import { EVENT_CATEGORIES, resolveEventImage, type EventDraft, type EventItem } from "@/lib/event-data";
+ 
+ export type AppUser = {
+   id: string;
+@@ -24,6 +25,7 @@ type EventStoreValue = {
+   updateEvent: (eventId: string, draft: EventDraft) => Promise<EventItem>;
+   deleteEvent: (eventId: string) => Promise<void>;
+   updateProfile: (displayName: string) => Promise<void>;
++  becomeOrganizer: () => Promise<void>;
+ };
+ 
+ const EventStoreContext = createContext<EventStoreValue | null>(null);
+@@ -45,7 +47,7 @@ function fromDatabaseEvent(row: Tables<"events">): EventItem {
+     organizer: row.organizer_name,
+     organizerRole: row.organizer_role,
+     ...(row.organizer_id ? { organizerId: row.organizer_id } : {}),
+-    image: row.image_url,
++    image: resolveEventImage(row.image_url),
+     featured: row.featured,
+   };
+ }
+@@ -75,6 +77,11 @@ export function EventStoreProvider({ children }: { children: ReactNode }) {
+   const [authLoading, setAuthLoading] = useState(true);
+ 
+   const refreshEvents = useCallback(async () => {
++    if (!isSupabaseConfigured()) {
++      setEventError(SUPABASE_NOT_CONFIGURED_MESSAGE);
++      setEventsLoading(false);
++      return;
++    }
+     setEventsLoading(true);
+     setEventError(null);
+     try {
+@@ -93,13 +100,33 @@ export function EventStoreProvider({ children }: { children: ReactNode }) {
+ 
+   useEffect(() => {
+     let active = true;
+-    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+-      if (!active) return;
+-      const nextUser = session?.user ?? null;
+-      setAuthUser(nextUser);
+-      setAuthLoading(nextUser !== null);
+-      if (!nextUser) setCurrentUser(null);
+-    });
++    if (!isSupabaseConfigured()) {
++      // Missing env vars must never crash the app: stay signed-out and let pages show the config message.
++      setAuthUser(null);
++      setCurrentUser(null);
++      setAuthLoading(false);
++      return () => {
++        active = false;
++      };
++    }
++    let data: ReturnType<typeof supabase.auth.onAuthStateChange>["data"];
++    try {
++      ({ data } = supabase.auth.onAuthStateChange((_event, session) => {
++        if (!active) return;
++        const nextUser = session?.user ?? null;
++        setAuthUser(nextUser);
++        setAuthLoading(nextUser !== null);
++        if (!nextUser) setCurrentUser(null);
++      }));
++    } catch (reason) {
++      console.error("[EventEase] Could not start the auth listener:", reason);
++      setAuthUser(null);
++      setCurrentUser(null);
++      setAuthLoading(false);
++      return () => {
++        active = false;
++      };
++    }
+ 
+     void supabase.auth.getUser().then(({ data: result }) => {
+       if (!active) return;
+@@ -210,6 +237,12 @@ export function EventStoreProvider({ children }: { children: ReactNode }) {
+         if (error) throw error;
+         setEvents((existing) => existing.filter((item) => item.id !== eventId));
+       },
++      becomeOrganizer: async () => {
++        if (!currentUser) throw new Error("Sign in before becoming an organizer.");
++        const { error } = await supabase.rpc("become_organizer");
++        if (error) throw error;
++        setCurrentUser((user) => (user ? { ...user, isOrganizer: true } : user));
++      },
+       updateProfile: async (displayName) => {
+         if (!currentUser) throw new Error("Sign in before updating your profile.");
+         const { data, error } = await supabase
+diff --git a/src/lib/supabase-config.ts b/src/lib/supabase-config.ts
+new file mode 100644
+index 0000000..60e03e4
+--- /dev/null
++++ b/src/lib/supabase-config.ts
+@@ -0,0 +1,18 @@
++/**
++ * Mirrors the lookup in src/integrations/supabase/client.ts so the UI can detect a missing
++ * configuration up front and show a clear message instead of crashing the whole app.
++ * Only the public URL and publishable (anon) key are ever read here. Never put a service-role key in VITE_ vars.
++ */
++function readEnv(viteName: string, serverName: string): string | undefined {
++  const fromVite = (import.meta.env as Record<string, string | undefined>)[viteName];
++  if (fromVite) return fromVite;
++  if (typeof process !== "undefined") return process.env?.[serverName] || undefined;
++  return undefined;
++}
++
++export function isSupabaseConfigured(): boolean {
++  return Boolean(readEnv("VITE_SUPABASE_URL", "SUPABASE_URL") && readEnv("VITE_SUPABASE_PUBLISHABLE_KEY", "SUPABASE_PUBLISHABLE_KEY"));
++}
++
++export const SUPABASE_NOT_CONFIGURED_MESSAGE =
++  "The database connection is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY (see .env.example) and restart.";
+diff --git a/src/routes/admin.tsx b/src/routes/admin.tsx
+index bee0f2a..d2fd2f1 100644
+--- a/src/routes/admin.tsx
++++ b/src/routes/admin.tsx
+@@ -11,6 +11,7 @@ import { useEventStore } from "@/lib/event-store";
+ import { supabase } from "@/integrations/supabase/client";
+ import type { Tables } from "@/integrations/supabase/types";
+ import { eventeaseHead } from "@/lib/seo";
++import { EventImage } from "@/components/eventease/event-image";
+ 
+ type Booking = Pick<Tables<"bookings">, "id" | "event_id" | "attendee_name" | "ticket_price" | "created_at">;
+ 
+@@ -138,7 +139,7 @@ function OrganizerDashboard() {
+                   const eventBookings = bookings.filter((booking) => booking.event_id === event.id);
+                   return (
+                     <article key={event.id} className="grid gap-5 py-6 lg:grid-cols-[160px_1fr_auto] lg:items-start">
+-                      <img src={event.image} alt="" className="aspect-[4/3] w-full rounded-md object-cover lg:w-[160px]" />
++                      <EventImage src={event.image} alt="" className="aspect-[4/3] w-full rounded-md object-cover lg:w-[160px]" />
+                       <div>
+                         <div className="flex flex-wrap items-center gap-2"><Badge variant="secondary">{event.category}</Badge><span className="text-sm text-muted-foreground">{formatEventDate(event.date, { month: "long", day: "numeric", year: "numeric" })} · {event.time}</span></div>
+                         <h3 className="mt-2 font-display text-xl font-bold">{event.title}</h3>
+diff --git a/src/routes/events.$eventId.tsx b/src/routes/events.$eventId.tsx
+index adb538f..32cf806 100644
+--- a/src/routes/events.$eventId.tsx
++++ b/src/routes/events.$eventId.tsx
+@@ -10,6 +10,7 @@ import { formatEventDate, formatPrice } from "@/lib/event-data";
+ import { useEventStore } from "@/lib/event-store";
+ import { supabase } from "@/integrations/supabase/client";
+ import { eventeaseHead } from "@/lib/seo";
++import { EventImage } from "@/components/eventease/event-image";
+ 
+ export const Route = createFileRoute("/events/$eventId")({
+   head: () => eventeaseHead("Event details | EventEase", "View event details and book your place with EventEase."),
+@@ -103,7 +104,7 @@ function EventDetailsPage() {
+         ) : (
+           <div className="grid items-start gap-8 md:grid-cols-[1.35fr_0.65fr]">
+             <div>
+-              <div className="overflow-hidden rounded-lg bg-muted"><img src={event.image} alt={event.title} className="aspect-[1.7/1] w-full object-cover" /></div>
++              <div className="overflow-hidden rounded-lg bg-muted"><EventImage src={event.image} alt={event.title} className="aspect-[1.7/1] w-full object-cover" /></div>
+               <div className="mt-6 flex flex-wrap items-center gap-2"><Badge>{event.category}</Badge>{event.featured && <Badge variant="secondary">Featured</Badge>}</div>
+               <h1 className="mt-4 font-display text-4xl font-extrabold">{event.title}</h1>
+               <div className="mt-5 flex flex-wrap gap-x-6 gap-y-3 text-sm text-muted-foreground">
+diff --git a/src/routes/explore.tsx b/src/routes/explore.tsx
+index f8910db..59be107 100644
+--- a/src/routes/explore.tsx
++++ b/src/routes/explore.tsx
+@@ -11,12 +11,13 @@ import { EVENT_CATEGORIES, eventLocations, filterEvents } from "@/lib/event-data
+ import { useEventStore } from "@/lib/event-store";
+ import { eventeaseHead } from "@/lib/seo";
+ 
++// Invalid or unknown values in the URL (e.g. ?price=bogus) fall back to "not set" instead of crashing the page.
+ const exploreSearch = z.object({
+-  q: z.string().optional(),
+-  category: z.string().optional(),
+-  location: z.string().optional(),
+-  price: z.enum(["all", "free", "paid"]).optional(),
+-  sort: z.enum(["soonest", "latest"]).optional(),
++  q: z.string().optional().catch(undefined),
++  category: z.string().optional().catch(undefined),
++  location: z.string().optional().catch(undefined),
++  price: z.enum(["all", "free", "paid"]).optional().catch(undefined),
++  sort: z.enum(["soonest", "latest"]).optional().catch(undefined),
+ });
+ 
+ export const Route = createFileRoute("/explore")({
+diff --git a/src/routes/index.tsx b/src/routes/index.tsx
+index aade00c..f7f7639 100644
+--- a/src/routes/index.tsx
++++ b/src/routes/index.tsx
+@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
+ import { EVENT_CATEGORIES, EVENT_HERO_IMAGE } from "@/lib/event-data";
+ import { useEventStore } from "@/lib/event-store";
+ import { eventeaseHead } from "@/lib/seo";
++import { EventImage } from "@/components/eventease/event-image";
+ 
+ export const Route = createFileRoute("/")({
+   head: () => eventeaseHead("EventEase — Discover Events. Create Memories.", "Find inspiring local events, meet your people, and book your next experience with EventEase."),
+@@ -19,7 +20,7 @@ function HomePage() {
+   return (
+     <SiteShell>
+       <section className="relative isolate flex min-h-[560px] items-center overflow-hidden bg-ink text-primary-foreground">
+-        <img src={EVENT_HERO_IMAGE} alt="A lively gathering of people at an EventEase event" className="absolute inset-0 -z-20 size-full object-cover" />
++        <EventImage src={EVENT_HERO_IMAGE} alt="A lively gathering of people at an EventEase event" className="absolute inset-0 -z-20 size-full object-cover" />
+         <div className="hero-veil absolute inset-0 -z-10" />
+         <div className="mx-auto w-full max-w-7xl px-5 py-20 lg:px-8">
+           <div className="max-w-2xl">
+diff --git a/src/routes/my-events.tsx b/src/routes/my-events.tsx
+index 3bb64d8..97533a2 100644
+--- a/src/routes/my-events.tsx
++++ b/src/routes/my-events.tsx
+@@ -11,6 +11,7 @@ import { useEventStore } from "@/lib/event-store";
+ import { supabase } from "@/integrations/supabase/client";
+ import type { Tables } from "@/integrations/supabase/types";
+ import { eventeaseHead } from "@/lib/seo";
++import { EventImage } from "@/components/eventease/event-image";
+ 
+ type Booking = Tables<"bookings">;
+ 
+@@ -20,7 +21,7 @@ export const Route = createFileRoute("/my-events")({
+ });
+ 
+ function MyEventsPage() {
+-  const { currentUser, authLoading, events, eventsLoading, refreshEvents, updateProfile } = useEventStore();
++  const { currentUser, authLoading, events, eventsLoading, refreshEvents, updateProfile, becomeOrganizer } = useEventStore();
+   const [bookings, setBookings] = useState<Booking[]>([]);
+   const [bookingsLoading, setBookingsLoading] = useState(true);
+   const [bookingsError, setBookingsError] = useState<string | null>(null);
+@@ -115,6 +116,19 @@ function MyEventsPage() {
+     }
+   }
+ 
++  const [organizerPending, setOrganizerPending] = useState(false);
++  async function requestOrganizer() {
++    setOrganizerPending(true);
++    try {
++      await becomeOrganizer();
++      toast.success("You can now create events from the organizer dashboard.");
++    } catch (reason) {
++      toast.error(reason instanceof Error ? reason.message : "Organizer access could not be enabled.");
++    } finally {
++      setOrganizerPending(false);
++    }
++  }
++
+   return (
+     <SiteShell>
+       <section className="mx-auto max-w-7xl px-5 py-12 lg:px-8">
+@@ -143,7 +157,7 @@ function MyEventsPage() {
+                     const event = events.find((item) => item.id === booking.event_id);
+                     return (
+                       <article key={booking.id} className="grid gap-4 py-5 sm:grid-cols-[120px_1fr_auto] sm:items-center">
+-                        {event ? <img src={event.image} alt="" className="aspect-[4/3] w-full rounded-md object-cover sm:w-[120px]" /> : <div className="grid aspect-[4/3] place-items-center rounded-md bg-muted sm:w-[120px]"><CalendarDays className="size-6 text-muted-foreground" /></div>}
++                        {event ? <EventImage src={event.image} alt="" className="aspect-[4/3] w-full rounded-md object-cover sm:w-[120px]" /> : <div className="grid aspect-[4/3] place-items-center rounded-md bg-muted sm:w-[120px]"><CalendarDays className="size-6 text-muted-foreground" /></div>}
+                         <div>
+                           <h3 className="font-display text-lg font-bold">{event?.title ?? "Event no longer available"}</h3>
+                           {event && <p className="mt-1 text-sm text-muted-foreground">{formatEventDate(event.date, { month: "long", day: "numeric", year: "numeric" })} · {event.time} · {event.location}</p>}
+@@ -160,6 +174,17 @@ function MyEventsPage() {
+             </section>
+ 
+             <section className="grid gap-10">
++              <div>
++                <div className="flex items-center gap-3 border-b pb-4"><CalendarDays className="size-5 text-brand" /><h2 className="font-display text-2xl font-bold">Host events</h2></div>
++                {currentUser.isOrganizer || currentUser.isAdmin ? (
++                  <Button asChild className="mt-5"><Link to="/admin">Open organizer dashboard</Link></Button>
++                ) : (
++                  <div className="mt-5 grid gap-3">
++                    <p className="text-sm text-muted-foreground">Want to run your own events? Enable organizer access to create events, upload images and see who booked.</p>
++                    <Button type="button" variant="outline" disabled={organizerPending} onClick={() => void requestOrganizer()}>{organizerPending ? "Enabling…" : "Become an organizer"}</Button>
++                  </div>
++                )}
++              </div>
+               <div>
+                 <div className="flex items-center gap-3 border-b pb-4"><CircleUserRound className="size-5 text-brand" /><h2 className="font-display text-2xl font-bold">Profile</h2></div>
+                 <form onSubmit={saveProfile} className="mt-5 grid gap-4">
+diff --git a/src/test/images-and-config.test.tsx b/src/test/images-and-config.test.tsx
+new file mode 100644
+index 0000000..99cd5d5
+--- /dev/null
++++ b/src/test/images-and-config.test.tsx
+@@ -0,0 +1,57 @@
++import { render, screen, waitFor } from "@testing-library/react";
++import { QueryClient } from "@tanstack/react-query";
++import { createRouter } from "@tanstack/react-router";
++import { describe, expect, it, vi } from "vitest";
++
++import { routeTree } from "@/routeTree.gen";
++import { BUNDLED_IMAGES, FALLBACK_EVENT_IMAGE, resolveEventImage } from "@/lib/event-data";
++import { validateEventImageFile } from "@/lib/event-images";
++import { EventStoreProvider, useEventStore } from "@/lib/event-store";
++
++describe("resolveEventImage", () => {
++  it("maps legacy Lovable paths to bundled files", () => {
++    expect(resolveEventImage("/__l5e/assets-v1/92524ff2/eventease-tech.png")).toBe(BUNDLED_IMAGES.tech);
++    expect(resolveEventImage("/__l5e/assets-v1/x/eventease-hero.png")).toBe(BUNDLED_IMAGES.hero);
++  });
++  it("passes bundled and https URLs through and falls back otherwise", () => {
++    expect(resolveEventImage("/images/eventease-music.svg")).toBe("/images/eventease-music.svg");
++    expect(resolveEventImage("https://x.supabase.co/storage/v1/object/public/event-images/u/a.png")).toContain("event-images");
++    expect(resolveEventImage("")).toBe(FALLBACK_EVENT_IMAGE);
++    expect(resolveEventImage("/__l5e/unknown.png")).toBe(FALLBACK_EVENT_IMAGE);
++    expect(resolveEventImage("javascript:alert(1)")).toBe(FALLBACK_EVENT_IMAGE);
++  });
++});
++
++describe("validateEventImageFile", () => {
++  it("accepts small jpg/png/webp and rejects others", () => {
++    expect(validateEventImageFile(new File(["x"], "a.png", { type: "image/png" }))).toBeNull();
++    expect(validateEventImageFile(new File(["x"], "a.gif", { type: "image/gif" }))).not.toBeNull();
++    expect(validateEventImageFile(new File([new ArrayBuffer(6 * 1024 * 1024)], "a.png", { type: "image/png" }))).not.toBeNull();
++  });
++});
++
++function Probe() {
++  const { eventError, authLoading, eventsLoading, currentUser } = useEventStore();
++  return <p data-testid="probe">{String(authLoading)}|{String(eventsLoading)}|{currentUser ? "user" : "anon"}|{eventError ?? "no-error"}</p>;
++}
++
++describe("EventStoreProvider without Supabase configuration", () => {
++  it("does not crash the app and reports a clear message", async () => {
++    vi.stubEnv("VITE_SUPABASE_URL", "");
++    vi.stubEnv("VITE_SUPABASE_PUBLISHABLE_KEY", "");
++    render(<EventStoreProvider><Probe /></EventStoreProvider>);
++    await waitFor(() => expect(screen.getByTestId("probe").textContent).toContain("not configured"));
++    expect(screen.getByTestId("probe").textContent).toContain("false|false|anon");
++    vi.unstubAllEnvs();
++  });
++});
++
++describe("/explore search params", () => {
++  it("ignores invalid values instead of throwing", () => {
++    const router = createRouter({ routeTree, context: { queryClient: new QueryClient() } });
++    const matches = router.matchRoutes("/explore", { price: "bogus", sort: "nope", q: "jazz" });
++    expect(matches.at(-1)?.routeId).toBe("/explore");
++    expect((matches.at(-1) as { searchError?: unknown }).searchError).toBeUndefined();
++    expect(matches.at(-1)?.search).toEqual({ q: "jazz" });
++  });
++});
+-- 
+2.43.0
+
