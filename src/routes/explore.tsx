@@ -1,7 +1,6 @@
 import { Search } from "lucide-react";
 import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
-import { zodValidator } from "@tanstack/zod-adapter";
 
 import { EventCard } from "@/components/eventease/event-card";
 import { SiteShell } from "@/components/eventease/app-shell";
@@ -21,7 +20,7 @@ const exploreSearch = z.object({
 });
 
 export const Route = createFileRoute("/explore")({
-  validateSearch: zodValidator(exploreSearch),
+  validateSearch: exploreSearch,
   head: () => eventeaseHead("Explore Events | EventEase", "Search upcoming events by category, city, ticket price, and date."),
   component: ExplorePage,
 });
